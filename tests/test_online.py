@@ -64,6 +64,25 @@ class OnlineTests(unittest.TestCase):
         new=copy.deepcopy(self.feed);new['sequence']=11;new['announcements'].append({**new['announcements'][0],'id':'synthetic-2'})
         self.accept(new);self.assertEqual(self.online.status()['unread_count'],1)
 
+    def test_cached_notice_order_respects_the_clock_and_read_is_idempotent(self):
+        now = datetime.now(timezone.utc)
+        self.feed['announcements'].append(dict(self.feed['announcements'][0], id='future',
+            published_at=(now+timedelta(hours=1)).isoformat(), expires_at=(now+timedelta(hours=3)).isoformat()))
+        self.accept()
+        def ids(hours):
+            with patch('core.online.time.time', return_value=(now+timedelta(hours=hours)).timestamp()):
+                return [item['id'] for item in self.online.status(True)['announcements']]
+        self.assertEqual(ids(0), ['synthetic-1'])
+        self.assertEqual(ids(2), ['future','synthetic-1'])
+        self.assertEqual(ids(3), ['synthetic-1'])
+        self.assertEqual(ids(144), [])
+        self.online.visible['synthetic-1'] = (2.1,None)
+        first = self.online.notice_read({'id':'synthetic-1'})
+        with patch.object(self.online,'_save',side_effect=AssertionError('duplicate write')):
+            again = self.online.notice_read({'id':'synthetic-1'})
+        self.assertEqual(first['revision'], again['revision'])
+        self.assertTrue(again['announcements'][0]['read'])
+
     def test_read_save_failure_does_not_consume_notice(self):
         self.online.visible['synthetic-1']=(2.1,None)
         with patch.object(self.online,'_save',side_effect=OSError('Synthetic failure')):

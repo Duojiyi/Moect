@@ -15,7 +15,7 @@ const active=(s:string)=>s==='running'||s==='queued'
 const names:Record<string,string>={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',discarded:'未保存',no_match:'无匹配消息'}
 const date=(s:any)=>s?new Date(typeof s==='number'?s*1000:s.replace(' ','T')).toLocaleDateString('zh-CN'):''
 
-type SessionProgress = {name:string; status:string; scanned:number; count:number; total:number|null; detail?:string}
+type SessionProgress = {name:string; status:string; scanned:number; count:number; total:number|null; repaired?:number; repair_total?:number; detail?:string}
 type ProgressPage = {rows:SessionProgress[]; total:number; limit:number}
 
 type ResourceSummary = Partial<Record<'available'|'missing'|'encrypted'|'unsupported'|'corrupt',number>>
@@ -27,7 +27,7 @@ const missingResourceHelp:Record<string,string> = {
  favorites:'在电脑微信打开对应的收藏和附件，等加载完成后，回收藏页刷新资源快照再导出。',
 }
 
-function ResourceStatusHint({summary,category}:{summary:ResourceSummary;category:string}){
+function ResourceStatusHint({summary,category,canMatch}:{summary:ResourceSummary;category:string;canMatch:boolean}){
  const {available=0,missing=0,encrypted=0,unsupported=0,corrupt=0}=summary
  if (!missing && !encrypted && !unsupported && !corrupt) return null
  const counts = [['缺失',missing],['加密',encrypted],['格式不支持',unsupported],['校验失败',corrupt]] as const
@@ -49,7 +49,11 @@ function ResourceStatusHint({summary,category}:{summary:ResourceSummary;category
    </dl>
    <div className="mt-2.5 space-y-1.5 border-t border-border pt-2 text-muted-foreground leading-relaxed">
     {!!missing&&<p>{missingResourceHelp[category]??missingResourceHelp.sessions}</p>}
-    {!!encrypted&&<p>{category==='stickers'?'加密的表情可以先在微信打开，再回表情包页试试「缓存所选表情资源」。':'如果是图片加密，先在电脑微信打开一张原图，再回对应页面点「恢复图片读取」后重新导出。'}</p>}
+    {!!encrypted&&<p>{canMatch
+     ?'可将原图另存到同一文件夹，在任务页点这条记录旁的「匹配本地原图」，再重新导出。'
+     :category==='stickers'?'加密的表情可以先在微信打开，再回表情包页试试「缓存所选表情资源」。'
+     :category==='favorites'?'请在电脑微信打开收藏的原图，回收藏页刷新资源快照后重新导出。'
+     :'请在电脑微信确认能打开原图，再重新导出。'}</p>}
     {!!unsupported&&<p>如已保留原文件，可以用支持该格式的软件打开。</p>}
     {!!corrupt&&<p>校验失败的文件可以在电脑微信重新下载后再导出。</p>}
    </div>
@@ -84,9 +88,11 @@ function BatchSessionProgress({id,status,panelId}:{id:string;status:string;panel
   {data&&<>
    <ul aria-label="各会话导出进度" className="max-h-64 divide-y divide-border/60 overflow-y-auto pr-1">
     {data.rows.map((row,index)=>{
-     const percent=['completed','discarded','no_match'].includes(row.status)?100:Math.min(99,Math.floor(row.scanned*100/Math.max(row.total??0,1)))
+     const percent=['completed','discarded','no_match'].includes(row.status)?100:Math.min(99,Math.floor((row.scanned+(row.repaired??0))*100/Math.max((row.total??0)+(row.repair_total??0),1)))
      const tone=row.status==='failed'?'text-destructive':row.status==='running'?'text-primary':'text-muted-foreground'
-     const countLabel=row.status==='completed'?'已导出 '+row.count.toLocaleString()+' 条':
+     const countLabel=row.repair_total?
+      (row.count?'新增 '+row.count.toLocaleString()+' 条 · ':'')+'补附件 '+(row.repaired??0).toLocaleString()+' / '+row.repair_total.toLocaleString():
+      row.status==='completed'?'已导出 '+row.count.toLocaleString()+' 条':
       row.total===null?'待统计':row.scanned.toLocaleString()+' / '+row.total.toLocaleString()+' 条'
      return <li key={offset+index} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-1 py-2.5">
       <span className="truncate font-medium text-foreground" title={row.name}>{row.name}</span>
@@ -143,7 +149,7 @@ export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{
    </Popover.Portal>
   </Popover.Root>}
   {summary?.skipped>0&&<span title="按导出设置主动跳过，未计为资源错误">已跳过 {summary.skipped} 项资源</span>}
-  {t.kind==='export'&&t.status==='completed'&&summary&&<ResourceStatusHint summary={summary} category={t.category}/>}
+  {t.kind==='export'&&t.status==='completed'&&summary&&<ResourceStatusHint summary={summary} category={t.category} canMatch={!!t.can_match_photos}/>}
  </>
  return <div>
  <div className={compact?'flex items-center justify-between px-4 py-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors':'flex items-center justify-between px-4 py-3.5 text-sm rounded-lg hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors group'}>
@@ -154,16 +160,18 @@ export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{
       className="flex min-w-0 items-center gap-1.5 rounded text-left text-sm font-medium text-foreground hover:text-primary focus-visible:outline-2 focus-visible:outline-primary">
       <ChevronDown aria-hidden="true" className={'size-3.5 shrink-0 text-muted-foreground transition-transform '+(expanded?'':'-rotate-90')}/>
       <span className="truncate">{t.title}</span>
-    </button>:<span className="text-sm font-medium text-foreground truncate">{t.title}</span>}{badge}{t.demo&&<Badge variant="secondary">演示</Badge>}
+    </button>:<span className="text-sm font-medium text-foreground truncate">{t.title}</span>}{badge}{t.demo&&<Badge variant="secondary">演示</Badge>}{!!t.partial_shards&&<Badge variant="secondary">部分记录</Badge>}
    </div>
    <div className={compact?'flex items-center gap-3 text-xs text-muted-foreground':'mt-0.5 flex flex-wrap items-center gap-3 text-xs text-muted-foreground/50'}>{metadata}</div>
    {active(t.status)&&<div className="mt-1.5 flex items-center gap-2"><Progress value={t.progress} className="h-1.5 rounded-full flex-1 max-w-[240px]"/><span className="text-xs font-medium text-muted-foreground/50 tabular-nums">{t.progress}%</span></div>}
-   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
+   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0||t.repaired>0||!!t.partial_shards))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
   </div>
   <div className="ml-3 flex items-center gap-1.5 flex-shrink-0">
    {t.status==='completed'&&t.incremental===true&&onIncremental&&
     <Button {...taskAction} aria-label="增量更新" title="增量更新"
      onClick={event=>onIncremental(event,t.id)}><RefreshCw className="w-4 h-4" aria-hidden="true"/></Button>}
+   {!compact&&t.can_open_partial&&<Button size="sm" variant="outline" className="rounded-full" onClick={()=>onAction('open_partial',t.id)}>仅打开可用部分</Button>}
+   {!compact&&t.can_match_photos&&<Button size="sm" variant="outline" className="rounded-full" title="选择直接存放另存原图的文件夹，仅本次连接有效" onClick={()=>onAction('choose_photos',t.id)}>匹配本地原图</Button>}
    {t.status==='failed'&&<Button {...taskAction} title="导出此任务的诊断信息" onClick={()=>onAction('choose_diagnostics',t.id)}><FileSearch className="w-4 h-4"/></Button>}
    {active(t.status)&&<Button {...taskAction} title="停止" onClick={()=>onAction('cancel',t.id)}><Square className="w-4 h-4"/></Button>}
    {t.status==='completed'&&t.kind==='export'&&<><Button {...taskAction} title="打开文件位置" onClick={()=>onAction('open_task_folder',t.id)}><FolderOpen className="w-4 h-4"/></Button><Button {...taskAction} title={openLabel} aria-label={openLabel} onClick={()=>onAction('open_export',t.id)}><FileText className="w-4 h-4" aria-hidden="true"/></Button></>}

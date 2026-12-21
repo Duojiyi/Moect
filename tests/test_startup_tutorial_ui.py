@@ -118,6 +118,27 @@ class StartupTutorialUiTests(unittest.TestCase):
         page.wait_for_selector('.asset-tutorial')
         self.assertEqual(page.evaluate("localStorage.getItem('synthetic-tutorial-moments')"),'seen')
 
+    def test_mcp_refresh_notice_navigates_only_and_expires(self):
+        page=self.page(seen=True)
+        page.evaluate("""() => {
+            const invoke = window.pywebview.api.invoke
+            window.__request='synthetic'
+            window.pywebview.api.invoke=async(action,payload)=>{
+                const response=await invoke(action,payload)
+                if(action==='state')response.result.mcp_refresh_request=window.__request
+                return response
+            }
+        }""")
+        toaster=page.locator('[data-qce-toaster]')
+        action=toaster.get_by_role('button',name='去会话页',exact=True)
+        expect(action).to_be_visible()
+        page.evaluate("window.__request=null")
+        expect(action).to_have_count(0)
+        page.evaluate("window.__request='next'")
+        action.click()
+        expect(page.locator('button[title="重新连接并整理微信"]')).to_be_visible()
+        self.assertFalse(page.evaluate("window.__calls.includes('reconnect')"))
+
     def test_mcp_help_is_manual_full_window_and_copies_the_local_config(self):
         page=self.page(seen=True)
         page.context.grant_permissions(['clipboard-read','clipboard-write'])
@@ -161,19 +182,22 @@ class StartupTutorialUiTests(unittest.TestCase):
             self.assertFalse(page.locator('.onboarding-slide').evaluate('el=>el.scrollWidth>el.clientWidth'))
             button=page.locator('.onboarding-next').bounding_box()
             self.assertLessEqual(button['y']+button['height'],720)
+            self.assertNotIn('恢复图片读取',page.locator('.onboarding-slide').inner_text())
             if index==2:
                 guide=page.locator('.onboarding-scene .tutorial-button-guide')
-                for name in ('重新连接并整理','刷新资源快照','恢复图片读取'):
+                for name in ('重新连接并整理','刷新资源快照'):
                     self.assertEqual(guide.get_by_role('heading',name=name,exact=True).count(),1)
             page.locator('.onboarding-next').click()
         page.wait_for_selector('.app-onboarding',state='detached')
         self.assertNotIn('startup_reconnect',page.evaluate('window.__calls'))
-        for kind in ('moments','stickers'):
+        for kind in ('moments','stickers','favorites'):
             page.evaluate('(kind)=>window.__wce.setTab(kind)',kind)
             tutorial=page.locator('.asset-tutorial');tutorial.wait_for()
-            for name in ('刷新资源快照','缓存所选表情资源' if kind=='stickers' else '恢复图片读取'):
-                self.assertEqual(tutorial.locator('.tutorial-button-guide').get_by_role('heading',name=name,exact=True).count(),1)
-            if kind=='stickers':self.assertNotIn('恢复图片读取',tutorial.inner_text())
+            guide=tutorial.locator('.tutorial-button-guide')
+            self.assertEqual(guide.get_by_role('heading',name='刷新资源快照',exact=True).count(),1)
+            if kind=='stickers':
+                self.assertEqual(guide.get_by_role('heading',name='缓存所选表情资源',exact=True).count(),1)
+            self.assertNotIn('恢复图片读取',tutorial.inner_text())
             self.assertEqual(page.locator('[data-qce-toaster]').count(),0)
             self.assertFalse(page.locator('.tutorial-main').evaluate('el=>el.scrollHeight>el.clientHeight+1'))
             tutorial.get_by_role('button',name='知道了',exact=True).click()

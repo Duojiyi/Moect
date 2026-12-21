@@ -54,12 +54,19 @@ class Api:
                 elif action=='window_close':window.destroy()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 return {'result':{'maximized':self._frame.isMaximized()}}
-            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_incremental'):
+            if action == 'choose_photo':
+                files = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                  file_types=('图片 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp)',))
+                if not files:
+                    return {'result': {'cancelled': True}}
+                return {'result': svc.set_photo(payload, files[0])}
+            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_incremental','choose_photos'):
                 folders=window.create_file_dialog(webview.FileDialog.FOLDER)
                 if not folders:return {'result':{'cancelled':True}}
                 if action=='choose_output':
                     result=svc.set_export_directory(folders[0])
-                elif action=='choose_archive':result=svc.import_archive(folders[0])
+                elif action=='choose_archive':result=svc.import_archive(folders[0], interactive=True)
+                elif action=='choose_photos':result=svc.match_photos(folders[0],payload.get('scope'))
                 elif action=='choose_incremental':result=svc.preview_incremental(folder=folders[0],request=payload.get('request'))
                 elif action=='choose_cache':result=svc.storage_job('storage_migrate', folders[0])
                 elif action=='choose_diagnostics':

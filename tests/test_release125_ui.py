@@ -59,7 +59,7 @@ class Release125UiTests(unittest.TestCase):
           window.__calls=[];window.__payloads=[];window.__assetPayloads=[];window.__prefs={zip:false,encrypt:false,has_password:false};
           window.__exportActions=[];
           const online={configured:false,checking:false,initial_check_done:true,revision:0,error:'',has_update:false,unread_count:0,announcements:[],download:{status:'idle'}};
-          const state={version:'1.2.5',theme:'light',accent:'violet',appearance:{},accents:[],export_dir:'Synthetic exports',image_recovery_skip_help:localStorage.getItem('synthetic-recovery-skip')==='true',
+          const state={version:'1.2.5',theme:'light',accent:'violet',appearance:{},accents:[],export_dir:'Synthetic exports',
             moments_timeline_help_hidden:localStorage.getItem('synthetic-moments-help-hidden')==='true',
             favorites_help_hidden:localStorage.getItem('synthetic-favorites-help-hidden')==='true',
             storage_dir:'D:/Synthetic cache',storage_busy:false,storage_warning:'',tasks:window.__fixtureTasks,online,
@@ -77,7 +77,6 @@ class Release125UiTests(unittest.TestCase):
             else if(action==='sessions')result=sessions;
             else if(action==='settings'){
               Object.assign(state,payload);
-              if(typeof payload.image_recovery_skip_help==='boolean')localStorage.setItem('synthetic-recovery-skip',String(payload.image_recovery_skip_help));
               if(typeof payload.moments_timeline_help_hidden==='boolean')localStorage.setItem('synthetic-moments-help-hidden',String(payload.moments_timeline_help_hidden));
               if(typeof payload.favorites_help_hidden==='boolean')localStorage.setItem('synthetic-favorites-help-hidden',String(payload.favorites_help_hidden));
               result=state;
@@ -101,7 +100,7 @@ class Release125UiTests(unittest.TestCase):
               result={state,deleted:previous-state.tasks.length};
             }
             else if(action==='open_task_folder'||action==='open_export'||action==='source')window.__exportActions.push({action,payload});
-            else if(action==='storage_info')result={path:state.storage_dir,bytes:2048,roots:[{path:state.storage_dir,current:true,bytes:2048,categories:{archives:1024,previews:1024}}]};
+            else if(action==='storage_info')result={path:state.storage_dir,bytes:2048,roots:[{path:state.storage_dir,current:true,bytes:2048,categories:{archives:1024,previews:512,'mcp-cache':512}}]};
             else if(action==='storage_cleanup'||action==='choose_cache')result={job:'synthetic-storage'};
             else if(action==='choose_diagnostics')result={path:'Synthetic report.json'};
             else if(action==='qce_preview')result={messages:[{msgId:'0_1_1',msgSeq:1,msgTime:1800000000,senderUid:'friend',senderUin:'',senderAvatar:'',
@@ -133,6 +132,52 @@ class Release125UiTests(unittest.TestCase):
         self.assertEqual(set(page.evaluate('window.__payloads[0].sessions')),{'friend','sample@chatroom'})
         self.assertEqual(errors,[])
 
+    def test_partial_snapshot_and_photo_matching_actions_are_scoped_to_applicable_tasks(self):
+        page, errors = self.app(tasks=[
+            dict(id='snapshot',title='合成快照',kind='connect',status='failed',can_open_partial=True),
+            dict(id='photo',title='有未读取图片的会话',kind='export',category='sessions',format='html',
+                 status='completed',resource_summary=dict(encrypted=1),can_match_photos=True),
+            dict(id='ordinary',title='普通失败',kind='connect',status='failed')])
+        page.evaluate("""() => {
+            const original = window.pywebview.api.invoke;
+            window.pywebview.api.invoke = async (action,payload) => {
+                if (action==='choose_photos') {window.__picked = true;return {result:{cancelled:true}}}
+                if (action==='open_partial') {
+                    window.__accepted=payload.id;
+                    window.__wce.state.library.partial_shards=1;
+                    return {result:structuredClone(window.__wce.state)};
+                }
+                return original(action,payload);
+            };
+        }""")
+        page.locator('#nav-tasks').click()
+        match = page.get_by_role('button', name='匹配本地原图', exact=True)
+        expect(match).to_have_count(1)
+        match.click()
+        page.wait_for_function('()=>window.__picked===true')
+        partial = page.get_by_role('button', name='仅打开可用部分', exact=True)
+        expect(partial).to_have_count(1)
+        partial.click()
+        page.wait_for_function("()=>window.__accepted==='snapshot'")
+        expect(page.get_by_text('当前仅显示可读取的记录',exact=False)).to_be_visible()
+        self.assertEqual(errors,[])
+
+    def test_partial_export_preserves_both_warnings_and_file_action(self):
+        page, errors = self.app()
+        page.evaluate("""window.__fixtureTasks.unshift({
+            id:'partial-archive', kind:'export', category:'sessions', title:'测试会话', status:'completed',
+            partial_shards:1, session_failed:2, detail:'有 1 个消息库未读取，记录可能不完整'
+        })""")
+        card = page.locator('[data-qce-toaster] .toast-glass').filter(has_text='已导出可读取的记录')
+        expect(card).to_contain_text('1 个消息库未读取')
+        expect(card).to_contain_text('2 个会话导出失败')
+        card.get_by_role('button', name='打开文件位置', exact=True).click()
+        page.wait_for_function("window.__exportActions.some(({action,payload})=>action==='open_task_folder'&&payload.id==='partial-archive')")
+        page.locator('#nav-tasks').click()
+        expect(page.get_by_text('部分记录', exact=True)).to_be_visible()
+        expect(page.get_by_text('有 1 个消息库未读取，记录可能不完整', exact=True)).to_be_visible()
+        self.assertEqual(errors, [])
+
     def test_completed_task_resource_help_shows_counts_on_hover_and_keyboard_focus(self):
         tasks = [
             dict(id='mixed', kind='export', category='sessions', format='sqlite', title='有缺失资源的会话', status='completed',
@@ -152,7 +197,7 @@ class Release125UiTests(unittest.TestCase):
         self.assertEqual(tooltip.locator('dt').all_inner_texts(),['缺失','加密','格式不支持','校验失败'])
         self.assertEqual(tooltip.locator('dd').all_inner_texts(),['30','2','0','1'])
         self.assertIn('重新连接并整理微信',tooltip.inner_text())
-        self.assertIn('恢复图片读取',tooltip.inner_text())
+        self.assertNotIn('恢复图片读取',tooltip.inner_text())
         self.assertIn('重新下载',tooltip.inner_text())
         page.mouse.move(10,10,steps=8)
         tooltip.wait_for(state='hidden')
@@ -224,6 +269,36 @@ class Release125UiTests(unittest.TestCase):
         page.evaluate("window.__fixtureTasks[0].status='completed'")
         expect(page.locator('[data-qce-toaster]').get_by_text('导出完成', exact=True)).to_have_count(1)
         self.assertEqual(errors, [])
+
+    def test_incremental_media_only_uses_the_same_dialog_and_preserves_the_count(self):
+        task = dict(id='existing',kind='export',category='sessions',format='html',
+                    title='本地归档',status='completed',incremental=True)
+        page, errors = self.app(tasks=[task])
+        page.evaluate("""() => {
+          const api=window.pywebview.api, invoke=api.invoke
+          api.invoke=async(action,payload)=>{
+            if(action==='preview_incremental')return {result:{token:'checked',name:'普通好友',
+              updated_at:'2026-12-10T14:30',count:900,batch:0,
+              choices:[{direction:'both',added:0,repaired:2,changed:1,legacy:false,remote:false}]}}
+            if(action==='start_incremental'){
+              window.started=payload
+              return {result:{job:'media'}}
+            }
+            return invoke(action,payload)
+          }
+        }""")
+        page.locator('#nav-tasks').click()
+        page.get_by_role('button',name='增量更新',exact=True).click()
+        dialog = page.get_by_role('dialog',name='增量更新',exact=True)
+        expect(dialog.locator('.frosted-dialog')).to_have_count(1)
+        expect(dialog.get_by_text('已有 900 条',exact=True)).to_be_visible()
+        expect(dialog.get_by_text('暂无新增消息',exact=True)).to_be_visible()
+        expect(dialog.get_by_text('本机找到 2 个可补齐的附件',exact=False)).to_be_visible()
+        expect(dialog.get_by_role('group',name='补充范围')).to_have_count(0)
+        dialog.get_by_role('button',name='开始更新',exact=True).click()
+        expect(dialog).to_be_hidden()
+        self.assertEqual(page.evaluate('window.started'),dict(token='checked',direction='both'))
+        self.assertFalse(errors)
 
     def test_incremental_cancel_ignores_stale_preview_and_empty_snapshot(self):
         task = dict(id='slow', kind='export', category='sessions', format='html', title='旧归档',
@@ -665,6 +740,57 @@ class Release125UiTests(unittest.TestCase):
         payload = page.evaluate('window.__payloads[0]')
         self.assertEqual((payload['timeRange'], payload['start'], payload['end']),
                          ('custom', f'{start}T00:00', f'{end}T23:59'))
+        self.assertEqual(errors, [])
+
+    def test_fast_cleanup_updates_usage_without_reloading_sessions(self):
+        page, errors = self.app()
+        page.evaluate("""() => {
+            const invoke = window.pywebview.api.invoke
+            window.pywebview.api.invoke = async (action, payload) => {
+                const reply = await invoke(action, payload)
+                if(action==='storage_cleanup')
+                    window.__fixtureTasks.unshift({id:reply.result.job, kind:'storage_cleanup', title:'清理', detail:'清理完成', status:'completed'})
+                if(action==='storage_info' && window.__fixtureTasks.length)
+                    reply.result.bytes=0
+                return reply
+            }
+            window.__wce.setTab('settings')
+        }""")
+        usage = page.locator('.storage-summary strong')
+        expect(usage).to_have_text('2.0 KB')
+        slider = page.get_by_role('slider', name='缓存占用上限', exact=True)
+        slider.press('Home')
+        page.wait_for_function('window.__wce.state.storage_limit_gb===1')
+        page.get_by_role('button', name='清理过期快照与缓存', exact=True).click()
+        dialog = page.get_by_role('dialog', name='清理过期缓存', exact=True)
+        dialog.get_by_role('button', name='开始清理', exact=True).click()
+        expect(page.get_by_role('status').filter(has_text='清理完成')).to_be_visible(timeout=3000)
+        expect(usage).to_have_text('0 B', timeout=2200)
+        self.assertEqual(page.evaluate("window.__calls.filter(c=>c==='sessions').length"),1)
+        self.assertEqual(errors, [])
+
+    def test_delayed_poll_does_not_restore_deleted_tasks(self):
+        page, errors = self.app(tasks=[dict(id='a', kind='export', category='sessions', title='临时任务', status='completed', progress=100)])
+        page.evaluate("""() => {
+            const invoke = window.pywebview.api.invoke
+            window.pywebview.api.invoke = async (action, payload) => {
+                const response = await invoke(action, payload)
+                if(action==='state' && !window.__release)
+                    await new Promise(resolve=>{ window.__release=resolve })
+                return response
+            }
+            window.__wce.setTab('tasks')
+        }""")
+        page.wait_for_function("() => typeof window.__release==='function'")
+        page.get_by_role('button', name='清空', exact=True).click()
+        dialog = page.get_by_role('dialog', name='清空全部任务记录', exact=True)
+        dialog.get_by_role('button', name='确认清理', exact=True).click()
+        expect(page.get_by_text('暂无任务记录',exact=True)).to_be_visible()
+        page.evaluate("""() => {
+            window.__release()
+            return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+        }""")
+        self.assertEqual(page.evaluate('window.__wce.state.tasks.length'),0)
         self.assertEqual(errors, [])
 
     def test_storage_limit_defaults_unlimited_and_remembers_keyboard_changes(self):
@@ -1587,6 +1713,37 @@ class Release125UiTests(unittest.TestCase):
         self.assertEqual(page.evaluate('window.__connectedAccount'),'account-30')
         self.assertEqual(errors,[])
 
+    def test_missing_image_can_be_linked_and_unlinked_in_preview(self):
+        page, errors = self.app()
+        page.evaluate("""() => {
+            const invoke = window.pywebview.api.invoke;
+            let linked = false, first = true;
+            window.pywebview.api.invoke = async (action, payload) => {
+                if (action === 'preview_media') return {result: {photo_id:'photo', photo_epoch:3, linked,
+                    kind:'image', url:linked ? window.__image : '', notice:linked ? '手动选择的图片' : '无法读取'}};
+                if (action === 'choose_photo' || action === 'unlink_photo') {
+                    if (payload.photo_id !== 'photo' || payload.photo_epoch !== 3 || payload.server_id !== '1')
+                        throw new Error('wrong message');
+                    if (first) {first = false; return {result:{cancelled:true}}}
+                    linked = action === 'choose_photo';
+                    return {result:{ok:true}};
+                }
+                return invoke(action, payload);
+            };
+            window.__wce.showPreview('friend');
+        }""")
+        preview = page.get_by_role('dialog', name='普通好友', exact=True)
+        choose = preview.get_by_role('button', name='选择本地图片', exact=True)
+        choose.click()
+        expect(choose).to_be_enabled()
+        choose.click()
+        expect(preview.get_by_role('button', name='更换图片', exact=True)).to_be_visible()
+        expect(preview.get_by_role('button', name='放大图片', exact=True)).to_be_visible()
+        preview.get_by_role('button', name='取消关联', exact=True).click()
+        expect(choose).to_be_visible()
+        expect(preview.get_by_role('button', name='放大图片', exact=True)).to_have_count(0)
+        self.assertEqual(errors, [])
+
     def test_local_media_preview_and_storage_and_diagnostic_entries_are_operable(self):
         page, errors = self.app()
         page.evaluate("window.__wce.showPreview('friend')")
@@ -1617,8 +1774,11 @@ class Release125UiTests(unittest.TestCase):
         page.keyboard.press('Escape')
         expect(preview).to_be_hidden()
         page.evaluate("window.__wce.setTab('settings')")
+        expect(page.locator('.storage-summary')).to_contain_text('MCP 索引与查询 512 B')
         page.get_by_role('button', name='清理过期快照与缓存', exact=True).click()
-        page.get_by_role('button', name='开始清理', exact=True).click()
+        cleanup=page.get_by_role('dialog', name='清理过期缓存', exact=True)
+        expect(cleanup).to_contain_text('MCP 索引与查询缓存')
+        cleanup.get_by_role('button', name='开始清理', exact=True).click()
         page.get_by_role('button', name='导出诊断信息', exact=True).click()
         page.wait_for_function('() => window.__calls.includes("storage_cleanup") && window.__calls.includes("choose_diagnostics")')
         self.assertEqual(errors, [])
@@ -1875,7 +2035,7 @@ class Release125UiTests(unittest.TestCase):
         self.assertFalse(page.get_by_role('list',name='各会话导出进度').is_visible())
         self.assertEqual(errors,[])
 
-    def test_manual_media_retry_requests_key_recovery_and_displays_the_image(self):
+    def test_manual_media_retry_reloads_the_image(self):
         page, errors = self.app()
         page.evaluate('''() => {
           const invoke=window.pywebview.api.invoke;
@@ -1912,40 +2072,27 @@ class Release125UiTests(unittest.TestCase):
         expect(cards.filter(has_text='表情包和朋友圈快照已更新')).to_have_count(0)
         self.assertEqual(errors, [])
 
-    def test_image_recovery_action_refreshes_preview_without_another_process_scan(self):
+    def test_photo_matching_completion_refreshes_open_image_preview(self):
         page, errors = self.app()
-        page.evaluate('''() => {
+        page.evaluate("""() => {
           const invoke=window.pywebview.api.invoke;
-          window.__recovered=false;window.__recoveryTasks=[];window.__mediaRetries=[];
+          window.__mediaRetries=[];
           window.pywebview.api.invoke=async(action,payload)=>{
-            if(action==='recover_images'){
-              window.__calls.push(action);
-              window.__recoveryTasks=[{id:'recovery',kind:'recover_images',title:'恢复图片读取',status:'running',progress:20}];
-              return {result:{job:'recovery'}};
-            }
             if(action==='preview_media'){
               window.__mediaRetries.push(payload.retry);
-              return {result:window.__recovered?{kind:'image',url:window.__image}:{notice:'合成图片等待恢复'}};
+              return {result:window.__matched?{kind:'image',url:window.__image}:{notice:'合成图片等待匹配'}};
             }
-            const response=await invoke(action,payload);
-            if(action==='state'){
-              response.result.tasks=structuredClone(window.__recoveryTasks);
-              response.result.library.data_revision=window.__recovered?'recovered':'original';
-            }
-            return response;
+            return invoke(action,payload);
           };
-        }''')
-        page.evaluate("window.__wce.setTab('sessions')")
-        page.get_by_role('button', name='恢复图片读取', exact=True).click()
-        self.assertNotIn('recover_images',page.evaluate('window.__calls'))
-        page.get_by_role('button',name='开始恢复',exact=True).click()
+        }""")
         page.evaluate("window.__wce.showPreview('friend')")
-        page.get_by_text('合成图片等待恢复', exact=True).wait_for()
-        page.wait_for_function('() => window.__wce.state.tasks.some(task=>task.kind==="recover_images")')
-        page.evaluate("window.__recovered=true;window.__recoveryTasks[0].status='completed'")
+        page.get_by_text('合成图片等待匹配', exact=True).wait_for()
+        page.evaluate("""() => {
+          window.__matched=true;
+          window.__fixtureTasks.unshift({id:'match',kind:'match_photos',title:'匹配本地原图',status:'completed'});
+        }""")
         page.get_by_alt_text('微信图片', exact=True).wait_for()
-        self.assertTrue(all(value is False for value in page.evaluate('window.__mediaRetries')))
-        self.assertEqual(page.evaluate('window.__calls.filter(action=>action==="recover_images").length'), 1)
+        self.assertEqual(page.evaluate('window.__mediaRetries'), [False, False])
         self.assertEqual(errors, [])
 
     def test_preview_renders_all_preset_faces_in_text_quotes_and_forward_records(self):
@@ -2164,8 +2311,7 @@ class Release125UiTests(unittest.TestCase):
             self.assertGreater(refresh.bounding_box()['x'],1700)
             if tab=='moments':
                 tutorial=page.get_by_role('button',name='新手教程',exact=True).bounding_box()
-                recovery=page.get_by_role('button',name='恢复图片读取',exact=True).bounding_box()
-                self.assertLess(tutorial['x'],recovery['x'])
+                self.assertLess(tutorial['x'],refresh.bounding_box()['x'])
         page.evaluate("window.__wce.setTab('settings')")
         cards=page.locator('.settings-grid > section')
         cards.first.wait_for()
@@ -2242,40 +2388,15 @@ class Release125UiTests(unittest.TestCase):
         self.assertEqual(page.get_by_text('微信归档已就绪',exact=True).count(),0)
         self.assertEqual(errors,[])
 
-    def test_recovery_help_cancels_without_work_and_remembers_skip_across_pages_and_reload(self):
-        page,errors=self.app()
-        page.evaluate("window.__wce.setTab('sessions')")
-        button=page.get_by_role('button',name='恢复图片读取',exact=True)
-        button.click()
-        dialog=page.get_by_role('dialog',name='恢复图片前，先在微信做好准备',exact=True)
-        dialog.wait_for()
+    def test_export_pages_have_no_manual_image_recovery(self):
+        page, errors = self.app()
+        for tab, label in [('sessions','批量选择'), ('moments','导出所选朋友圈'), ('favorites','导出所选收藏')]:
+            with self.subTest(tab=tab):
+                page.evaluate('(tab)=>window.__wce.setTab(tab)', tab)
+                expect(page.get_by_role('button',name=label,exact=True)).to_be_visible()
+                expect(page.get_by_role('button',name='恢复图片读取',exact=True)).to_have_count(0)
         self.assertNotIn('recover_images',page.evaluate('window.__calls'))
-        dialog.get_by_role('checkbox',name='不再提示',exact=True).check()
-        dialog.get_by_role('button',name='关闭',exact=True).click()
-        dialog.wait_for(state='hidden')
-        self.assertNotIn('recover_images',page.evaluate('window.__calls'))
-        button.click();dialog.wait_for()
-        self.assertFalse(dialog.get_by_role('checkbox',name='不再提示',exact=True).is_checked())
-        dialog.get_by_role('button',name='开始恢复',exact=True).click()
-        page.wait_for_function('()=>window.__calls.filter(x=>x==="recover_images").length===1')
-        dialog.wait_for(state='hidden')
-        page.evaluate("window.__wce.setTab('moments')")
-        page.get_by_role('button',name='恢复图片读取',exact=True).click();dialog.wait_for()
-        dialog.get_by_role('checkbox',name='不再提示',exact=True).check()
-        dialog.get_by_role('button',name='开始恢复',exact=True).click()
-        page.wait_for_function('()=>window.__calls.filter(x=>x==="recover_images").length===2')
-        dialog.wait_for(state='hidden')
-        page.evaluate("window.__wce.setTab('sessions')")
-        button.click()
-        page.wait_for_function('()=>window.__calls.filter(x=>x==="recover_images").length===3')
-        self.assertEqual(dialog.count(),0)
-        page.reload();page.wait_for_function('()=>window.__ready===true')
-        page.evaluate("window.__wce.setTab('sessions')")
-        button.click()
-        page.wait_for_function('()=>window.__calls.includes("recover_images")')
-        self.assertEqual(dialog.count(),0)
-        self.assertNotIn('refresh_assets',page.evaluate('window.__calls'))
-        self.assertEqual(errors,[])
+        self.assertEqual(errors, [])
 
     def test_normal_reconnect_keeps_start_and_completion_toasts(self):
         page,errors=self.app()

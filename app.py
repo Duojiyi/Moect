@@ -81,15 +81,19 @@ class Bridge(QObject):
                 elif action=='window_close':self.window.close()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 self.send(request_id,{'maximized':self.window.isMaximized()});return
-            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics'):
-                title={'choose_archive':'选择已解密备份','choose_output':'选择导出位置','choose_storage':'选择微信账号数据目录','choose_cache':'选择缓存位置','choose_diagnostics':'选择诊断文件保存位置'}[action]
+            if action == 'choose_photo':
+                photo, _ = QFileDialog.getOpenFileName(self.window, '为这条消息选择图片', '', '图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp)')
+                if not photo:
+                    self.send(request_id, {'cancelled': True}); return
+            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_photos'):
+                title={'choose_archive':'选择已解密备份','choose_output':'选择导出位置','choose_storage':'选择微信账号数据目录','choose_cache':'选择缓存位置','choose_diagnostics':'选择诊断文件保存位置','choose_photos':'选择直接存放另存原图的文件夹'}[action]
                 folder=QFileDialog.getExistingDirectory(self.window,title)
                 if not folder:
                     self.send(request_id, {'cancelled':True}); return
                 if action=='choose_output':
                     self.send(request_id,self.service.set_export_directory(folder)); return
-                selected={'choose_archive':'import_path','choose_storage':'storage_path','choose_cache':'cache_path','choose_diagnostics':'diagnostics_path'}
-                action, payload=selected[action],{'path':folder,'id':payload.get('id')}
+                selected={'choose_archive':'import_path','choose_storage':'storage_path','choose_cache':'cache_path','choose_diagnostics':'diagnostics_path','choose_photos':'choose_photos'}
+                action, payload=selected[action],{'path':folder,'id':payload.get('id'),'scope':payload.get('scope')}
             if action in ('open_export','open_task_folder','open_output'):
                 if action=='open_task_folder' and os.name=='nt':
                     reveal_file(self.service.task_file(payload.get('id')))
@@ -113,7 +117,9 @@ class Bridge(QObject):
                 result=self.service.online.prepare_apply();self.send(request_id,result);self.window.close();return
             def work(rid=request_id, a=action, p=payload):
                 try:
-                    if a=='import_path': result=self.service.import_archive(p['path'])
+                    if a=='import_path': result=self.service.import_archive(p['path'], interactive=True)
+                    elif a=='choose_photos': result=self.service.match_photos(folder,p['scope'])
+                    elif a=='choose_photo': result=self.service.set_photo(p,photo)
                     elif a=='storage_path': result=self.service.add_storage(p['path'])
                     elif a=='cache_path': result=self.service.storage_job('storage_migrate',p['path'])
                     elif a=='diagnostics_path':

@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import {ArrowRight,BookOpen,Check,CheckCircle2,Download,FolderHeart,Image,Images,KeyRound,MessageCircle,RefreshCw,Smile,Sticker,X} from 'lucide-react'
+import {ArrowRight,BookOpen,Check,CheckCircle2,Download,FolderHeart,Image,Images,MessageCircle,RefreshCw,Smile,Sticker,X} from 'lucide-react'
 import {WindowControls,WindowDragRegion} from '@/components/ui/window-controls'
 import {Button} from '@/components/ui/button'
 import {toast} from '@/components/ui/toast'
@@ -72,8 +72,7 @@ export function ResourceButtonGuide({kind}:{kind:Kind}){
   return <div className="tutorial-button-guide">
     {kind==='app'&&<section><MessageCircle/><div><small>聊天或语音没更新</small><h3>重新连接并整理</h3><p>重新读取本机记录，更新会话和语音。</p></div></section>}
     <section><RefreshCw/><div><small>{sticker?'少了表情分类':kind==='app'?'朋友圈或表情内容没更新':kind==='favorites'?'少了收藏，或收藏语音没更新':'少了朋友圈内容'}</small><h3>刷新资源快照</h3><p>{sticker?'先在微信打开对应分类，再点它，更新分类和数量。':kind==='favorites'?'先在微信打开收藏、下载附件或播放语音，再点它，更新收藏及语音快照。':'在微信浏览后点它，让刚加载的内容出现在列表里。'}</p></div></section>
-    {sticker?<section><Download/><div><small>提前准备所选分类的表情文件</small><h3>缓存所选表情资源</h3><p>先用本机文件，缺少时尝试下载。也可直接导出，并勾选尝试下载。</p></div></section>
-      :<section><KeyRound/><div><small>本机有图片，但打不开</small><h3>恢复图片读取</h3><p>先在微信打开一张近期原图，再点它。任务完成后重新检查预览。</p></div></section>}
+    {sticker&&<section><Download/><div><small>提前准备所选分类的表情文件</small><h3>缓存所选表情资源</h3><p>先用本机文件，缺少时尝试下载。也可直接导出，并勾选尝试下载。</p></div></section>}
   </div>
 }
 

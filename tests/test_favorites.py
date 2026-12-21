@@ -169,6 +169,20 @@ class FavoriteTests(unittest.TestCase):
         self.assertEqual((out / resource['path']).read_bytes(), original)
         self.assertEqual(result['resource_summary']['unsupported'], 1)
         self.assertEqual(result['resource_summary']['missing'], 0)
+        report=json.loads((out/'resource-report.jsonl').read_text('utf-8'))
+        self.assertEqual((report['missing'],report['unsupported'],report['thumbnail_only']),(0,1,0))
+
+    def test_favorite_preview_and_playable_voice_are_not_thumbnail_only(self):
+        digest=hashlib.md5(PNG).hexdigest()
+        xml=('<favitem><source><msgid>123</msgid></source><datalist><dataitem datatype="3">'
+             f'<thumbfullmd5>{digest}</thumbfullmd5></dataitem></datalist></favitem>')
+        with closing(sqlite3.connect(Path(self.library['root'])/'favorite/favorite.db')) as db,db:
+            db.execute('UPDATE fav_db_item SET content=? WHERE local_id=5',(xml,))
+        out,_=self.export(ids=['5'])
+        block=json.loads((out/'data.json').read_text('utf-8'))['items'][0]['blocks'][0]
+        self.assertEqual({r['role'] for r in block['resources']},{'main','thumbnail'})
+        report=json.loads((out/'resource-report.jsonl').read_text('utf-8'))
+        self.assertEqual((report['missing'],report['unsupported'],report['thumbnail_only']),(0,0,0))
 
     def test_favorite_index_only_stages_selected_files_and_rechecks_their_content(self):
         from core.resources import ResourceStore
@@ -271,6 +285,8 @@ class FavoriteTests(unittest.TestCase):
         block=json.loads((out/'data.json').read_text('utf-8'))['items'][0]['blocks'][0]
         self.assertEqual(len(block['resources']),1);self.assertEqual(block['resources'][0]['role'],'thumbnail')
         self.assertIn('原文件',block['notice'])
+        report=json.loads((out/'resource-report.jsonl').read_text('utf-8'))
+        self.assertEqual((report['missing'],report['unsupported'],report['thumbnail_only']),(1,0,1))
 
     def test_unplayable_original_extension_is_sanitized_and_cannot_escape_export_directory(self):
         blob=b'unrecognized file';digest=hashlib.md5(blob).hexdigest()

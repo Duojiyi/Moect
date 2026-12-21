@@ -24,6 +24,50 @@ class ConfigSafetyTests(unittest.TestCase):
         self.addCleanup(service.shutdown)
         return service
 
+    def test_obsolete_recovery_tasks_are_history_only(self):
+        saved = {'image_recovery_skip_help':True, 'tasks':[
+            dict(id='old', kind='recover_images', status='running', title='旧版任务'),
+            dict(id='failed', kind='recover_images', status='failed', title='旧版失败',
+                 detail='请在本条任务中点「匹配本地原图」', can_match_photos=True),
+            dict(id='kept', kind='export', status='completed', title='旧版导出')]}
+        self.path.write_text(json.dumps(saved), encoding='utf-8')
+        service = self.open()
+        with self.assertRaisesRegex(ValueError, '不支持的操作'):
+            service.call('recover_images', {})
+        state = service.state()
+        self.assertNotIn('image_recovery_skip_help', state)
+        self.assertEqual({t['id']:t['status'] for t in state['tasks']},
+                         {'old':'interrupted', 'failed':'failed', 'kept':'completed'})
+        for task in state['tasks']:
+            self.assertNotIn('can_match_photos', task)
+            self.assertNotIn('匹配本地原图', task.get('detail', ''))
+        service.shutdown()
+        self.assertNotIn('image_recovery_skip_help', json.loads(self.path.read_text(encoding='utf-8')))
+
+    def test_one_damaged_task_row_does_not_break_session_sorting(self):
+        from core.service import session_scope
+        lib = dict(root=str(self.root/'snapshot'), wxid='synthetic')
+        scope = session_scope(lib)
+        rows = [dict(session=uid, status='completed', count=n)
+                for uid, n in [('friend',5),('bad',None),(123,3),('bad',-1)]]
+        task = dict(id='old', kind='export', status='completed', session_scope=scope, session_progress=rows)
+        self.path.write_text(json.dumps(dict(library=lib, tasks=[task])), encoding='utf-8')
+        stats = self.open().session_stats(scope)
+        self.assertEqual(list(stats), ['friend:friend'])
+        self.assertEqual(stats['friend:friend']['exportedMessageCount'], 5)
+
+    def test_noop_settings_and_empty_history_do_not_write_or_discard_preferences(self):
+        service = self.open()
+        service.settings({'theme':'dark', 'storage_limit_gb':5})
+        with patch.object(service, 'save', side_effect=OSError('disk full')) as save:
+            service.settings({'theme':'dark', 'storage_limit_gb':5})
+            self.assertEqual(service.delete_tasks({'clear':True})['deleted'], 0)
+            save.assert_not_called()
+            with self.assertRaises(OSError):
+                service.settings({'theme':'light', 'storage_limit_gb':1, 'favorites_help_hidden':True})
+        self.assertEqual((service.config['theme'],service.config['storage_limit_gb']), ('dark',5))
+        self.assertFalse(service.config['favorites_help_hidden'])
+
     def test_second_desktop_process_blocked_until_shutdown(self):
         first = self.open()
         first.settings({'theme': 'dark'})

@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react'
-import {Bookmark,BookOpen,Download,KeyRound,RefreshCw,Search} from 'lucide-react'
+import {Bookmark,BookOpen,Download,RefreshCw,Search} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
 import {Dialog,DialogContent,DialogTitle,useDialogTriggerShape} from '@/components/ui/dialog'
@@ -13,7 +13,7 @@ import {DismissibleHelp} from './DismissibleHelp'
 import {WeChatText} from './WeChatText'
 import {call} from './native'
 
-type Props={library:any;busy:boolean;helpHidden:boolean;onHideHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onRefreshQueued:()=>void;onRecoverImages:()=>void;onOverlayChange:(open:boolean)=>void}
+type Props={library:any;busy:boolean;helpHidden:boolean;onHideHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onRefreshQueued:()=>void;onOverlayChange:(open:boolean)=>void}
 const field='h-9 rounded-full bg-muted/60 px-3 text-[13px] border border-border outline-none min-w-0'
 
 function FavoriteBlocks({blocks}:{blocks:any[]}){
@@ -27,7 +27,7 @@ function FavoriteBlocks({blocks}:{blocks:any[]}){
   </div>)}</div>
 }
 
-export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onExportQueued,onRefreshQueued,onRecoverImages,onOverlayChange}:Props){
+export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onExportQueued,onRefreshQueued,onOverlayChange}:Props){
   const tutorial=useAssetTutorial('favorites')
   const packaging=useArchivePreferences(true)
   const [data,setData]=useState<any>(null),[loading,setLoading]=useState(false),[error,setError]=useState('')
@@ -83,7 +83,7 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
   return <><AssetTutorial kind="favorites" open={tutorial.open} onClose={tutorial.close}/>
     <div className="page-shell asset-page space-y-6">
       <header className="asset-heading flex items-start justify-between gap-4"><h2 className="text-lg flex items-center gap-2"><Bookmark className="w-5 h-5 text-primary"/>收藏</h2>
-        <div className="flex flex-wrap items-center justify-end gap-2"><Button size="sm" variant="ghost" className="rounded-full" onClick={tutorial.show}><BookOpen className="w-3.5 h-3.5 mr-1.5"/>新手教程</Button><Button size="sm" variant="outline" className="rounded-full" onClick={onRecoverImages} disabled={!library?.live||busy||submitting}><KeyRound className="w-3.5 h-3.5 mr-1.5"/>恢复图片读取</Button><Button id="favorites-refresh-resources" size="sm" variant="outline" className="rounded-full" onClick={refresh} disabled={!library?.live||busy||submitting}><RefreshCw className="w-3.5 h-3.5 mr-1.5"/>刷新资源快照</Button></div>
+        <div className="flex flex-wrap items-center justify-end gap-2"><Button size="sm" variant="ghost" className="rounded-full" onClick={tutorial.show}><BookOpen className="w-3.5 h-3.5 mr-1.5"/>新手教程</Button><Button id="favorites-refresh-resources" size="sm" variant="outline" className="rounded-full" onClick={refresh} disabled={!library?.live||busy||submitting}><RefreshCw className="w-3.5 h-3.5 mr-1.5"/>刷新资源快照</Button></div>
       </header>
       {!connected?<div className="rounded-xl bg-primary/5 p-5 space-y-3"><p className="text-sm">请先连接微信账号，读取本机收藏。</p><Button className="rounded-full" onClick={onConnect}>连接微信</Button></div>:<>
         <section className="rounded-2xl border border-border p-5 space-y-4">

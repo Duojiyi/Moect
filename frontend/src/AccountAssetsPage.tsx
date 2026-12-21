@@ -1,6 +1,6 @@
 import {ArchiveOptions,useArchivePreferences} from './ArchiveOptions'
 import {useEffect,useMemo,useRef,useState} from 'react'
-import {Download,RefreshCw,Sticker,Images,Check,BookOpen,KeyRound} from 'lucide-react'
+import {Download,RefreshCw,Sticker,Images,Check,BookOpen} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
 import {Dialog,DialogContent,DialogTitle,useDialogTriggerShape} from '@/components/ui/dialog'
@@ -14,11 +14,11 @@ import {AssetTutorial,useAssetTutorial} from './AssetTutorial'
 import {DismissibleHelp} from './DismissibleHelp'
 import {WeChatText} from './WeChatText'
 
-type Props={kind:'stickers'|'moments';library:any;busy:boolean;timelineHelpHidden:boolean;onHideTimelineHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onRefreshQueued:()=>void;onRecoverImages:()=>void;onTutorialChange?:(open:boolean)=>void}
+type Props={kind:'stickers'|'moments';library:any;busy:boolean;timelineHelpHidden:boolean;onHideTimelineHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onRefreshQueued:()=>void;onTutorialChange?:(open:boolean)=>void}
 const field='h-9 rounded-full bg-black/[0.04] dark:bg-white/[0.06] px-3 text-[13px] border-0 outline-none min-w-0'
 const momentAuthorHelp='列表包含本机朋友圈缓存中出现的账号，重名时请选择具体 UID'
 
-export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTimelineHelp,onConnect,onExportQueued,onRefreshQueued,onRecoverImages,onTutorialChange}:Props){
+export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTimelineHelp,onConnect,onExportQueued,onRefreshQueued,onTutorialChange}:Props){
   const tutorial=useAssetTutorial(kind)
   useEffect(()=>{onTutorialChange?.(tutorial.open);return()=>onTutorialChange?.(false)},[tutorial.open,onTutorialChange])
   const packaging=useArchivePreferences(true)
@@ -82,7 +82,7 @@ export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTi
           const ids=(result.groups||[]).filter((g:any)=>g.count>0).map((g:any)=>g.id)
           setSelected(new Set(loaded?.total ? ids.filter((id:string)=>selected.has(id)) : ids))
         }else {
-          // Image recovery reloads thumbnails without changing the underlying posts.
+          // Matching local photos refreshes thumbnails without changing the posts.
           if(!data||data.revision!==result.revision){setSelected(new Set());setAll(true)}
           setAuthors(result.authors||[])
         }
@@ -127,7 +127,7 @@ export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTi
   const toggle=(id:string)=>setSelected(previous=>{const result=new Set(previous);result.has(id)?result.delete(id):result.add(id);return result})
   return <><AssetTutorial kind={kind} open={tutorial.open} onClose={tutorial.close}/><div className="page-shell asset-page space-y-6">
     <div className="asset-heading flex items-start justify-between gap-4"><div className="space-y-1.5"><h2 className="text-lg font-semibold flex items-center gap-2"><Icon className="w-5 h-5 text-primary"/>{sticker?'表情包':'朋友圈'}</h2></div>
-      <div className="flex flex-wrap items-center justify-end gap-2"><Button size="sm" variant="ghost" className="rounded-full" onClick={tutorial.show}><BookOpen className="w-3.5 h-3.5 mr-1.5"/>新手教程</Button>{!sticker&&<Button size="sm" variant="outline" className="rounded-full" onClick={onRecoverImages} disabled={!library?.live||busy||submitting}><KeyRound className="w-3.5 h-3.5 mr-1.5"/>恢复图片读取</Button>}<Button id={kind+'-refresh-resources'} size="sm" variant="outline" className="rounded-full" onClick={refresh} disabled={!library?.live||busy||submitting}><RefreshCw className="w-3.5 h-3.5 mr-1.5"/>{busy?'正在整理':'刷新资源快照'}</Button></div>
+      <div className="flex flex-wrap items-center justify-end gap-2"><Button size="sm" variant="ghost" className="rounded-full" onClick={tutorial.show}><BookOpen className="w-3.5 h-3.5 mr-1.5"/>新手教程</Button><Button id={kind+'-refresh-resources'} size="sm" variant="outline" className="rounded-full" onClick={refresh} disabled={!library?.live||busy||submitting}><RefreshCw className="w-3.5 h-3.5 mr-1.5"/>{busy?'正在整理':'刷新资源快照'}</Button></div>
     </div>
     {!library||library.demo?<div className="rounded-xl bg-primary/5 p-5 space-y-3"><p className="text-sm">请先连接真实微信账号。</p><Button className="rounded-full" onClick={onConnect}>连接微信</Button></div>:<>
       {!sticker&&<div className="rounded-xl border border-border/70 p-5 space-y-4">
@@ -208,8 +208,8 @@ export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTi
                   {!data.pendingThumbnails&&post.image_count>(post.thumbnails?.length||0)&&(
                     <p className="text-xs text-muted-foreground">
                       {data.thumbnailError?'缩略图加载失败，请刷新后重试。':post.media_status?.includes('encrypted')
-                        ?'本地图片已缓存但尚未解密，请点击上方“恢复图片读取”。'
-                        :`另有 ${post.image_count-(post.thumbnails?.length||0)} 张图片未预览，可先恢复图片读取；本地未缓存的内容需在微信打开后刷新。`}
+                        ?'部分图片暂时无法预览。导出后可在任务页查看资源详情。'
+                        :`另有 ${post.image_count-(post.thumbnails?.length||0)} 张图片未预览。若本机没有原图，请在微信中打开后刷新。`}
                     </p>
                   )}
                   <p className="line-clamp-4 whitespace-pre-wrap break-words text-[13px] [overflow-wrap:anywhere]">

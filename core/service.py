@@ -19,13 +19,14 @@ from pathlib import Path
 from dataclasses import dataclass
 from functools import cached_property
 
-from .data import Archive, validate_root
+from .data import Archive, MissingMessageDatabase, validate_root
 from .demo import DemoArchive
-from .exporting import FORMATS, export_index, export_session, clean, export_folder_name, safe_name, unused_folder
+from .exporting import FORMATS, export_index, export_session, clean, export_folder_name, safe_name, time_span, unused_folder
 from .sqlite_export import arrange_sqlite_media, merge_sqlite_exports
 from .avatars import AvatarStore, image_type, avatar_host, snapshot_avatar
 from .media_codec import is_flac_message
 from .resources import BatchMediaIndex
+from .local_photos import LocalPhotos, photo_id, photo_index, selected_file
 from .version import VERSION,APP_NAME,TUTORIAL_REVISION
 from .paths import app_data_root, atomic_write_bytes
 from .config_file import ConfigFile
@@ -34,7 +35,7 @@ from .themes import ACCENT_IDS,palette,accent_choices
 from .archive_packaging import archive_files, public_options, update_options, export_options, package_folder, folder_sizes
 from .diagnostics import ConnectionProblem, environment
 from .streaming import run_export_workers
-from . import incremental, storage
+from . import incremental, mcp_refresh, storage
 from wx4 import WECHAT_TIME_ZONE
 from wx4.forward import build_forward
 from wx4.reader import Wx4Data
@@ -80,6 +81,12 @@ def check_request_size(action, payload):
     if len(json.dumps(payload)) > 100000:
         raise ValueError('请求过大')
 
+
+HELP_FLAGS = {
+    'storage_limit_help_hidden': '缓存说明显示选项无效',
+    'moments_timeline_help_hidden': '公共朋友圈说明显示选项无效',
+    'favorites_help_hidden': '收藏说明显示选项无效',
+}
 
 def session_sort(value):
     if not isinstance(value,dict) or value.get('field') not in SORT_FIELDS or value.get('order') not in ('asc','desc'):
@@ -193,6 +200,8 @@ class Service:
         self._moments_preview_cache={}
         self._session_snapshot = None
         self._library_epoch = 0
+        self._pending_partial = None
+        self._local_photos = None
         self._incremental = {}
         self._storage_epoch = 0
         self._startup_reconnect_done = False
@@ -231,6 +240,10 @@ class Service:
             for field in ('wxid','account_dir','assets_root','media_dir','assets_revision','media_revision','finder_account','backup_id'):
                 if field in library and not isinstance(library[field], str):
                     library.pop(field)
+            for field in ('excluded_shards', 'message_files'):
+                paths = library.get(field)
+                if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
+                    library.pop(field, None)
             for field in ('wxid','name'):
                 if not isinstance(library['profile'].get(field), str):
                     library['profile'].pop(field, None)
@@ -283,13 +296,12 @@ class Service:
         try:self.config['session_sort']=session_sort(self.config.get('session_sort'))
         except ValueError:self.config['session_sort']={'field':'lastActivity','order':'desc'}
         if not isinstance(self.config.get('accent'),str) or self.config['accent'] not in ACCENT_IDS:self.config['accent']='violet'
-        self.config['image_recovery_skip_help']=self.config.get('image_recovery_skip_help') is True
-        self.config['storage_limit_help_hidden']=self.config.get('storage_limit_help_hidden') is True
-        self.config['moments_timeline_help_hidden']=self.config.get('moments_timeline_help_hidden') is True
-        self.config['favorites_help_hidden']=self.config.get('favorites_help_hidden') is True
+        for key in HELP_FLAGS:
+            self.config[key] = self.config.get(key) is True
         seen=self.config.get('tutorials_seen')
         self.config['tutorials_seen']={kind:seen.get(kind,'') if isinstance(seen,dict) and isinstance(seen.get(kind),str) else ''
                                       for kind in ('app','moments','stickers','favorites')}
+        self.config.pop('image_recovery_skip_help',None)
         self.config.pop('asset_tutorials',None)
         self.config.pop('app_onboarding_seen',None)
         # Capture before the frontend marks the tutorial as shown. The first
@@ -305,6 +317,16 @@ class Service:
     def export_theme(self):
         with self.lock:return {'mode':self.config['theme'],'accent':self.config['accent']}
 
+    def _save_changes(self, **changes):
+        """Caller holds self.lock. Publish related fields together or keep the old state."""
+        previous = self.config.copy()
+        self.config.update(changes)
+        try:
+            self.save()
+        except BaseException:
+            self.config = previous
+            raise
+
     def save(self):
         with self.lock:
             finished = [t for t in self.config['tasks'] if t['status'] not in ('queued', 'running')]
@@ -316,11 +338,14 @@ class Service:
             self.config['tasks'] = tasks
             tracked = {t['id'] for t in self.config['tasks']}
             self.events = {key: event for key, event in self.events.items() if key in tracked}
+            if self._pending_partial and self._pending_partial[0] not in tracked:
+                self._pending_partial = None
 
     def archive(self, library=None, *, identity_from=None):
         with self.lock:
             lib = library or self.library
             snapshot = self._session_snapshot
+            photos = self._local_photos
             cache_root = self.storage_root
         if not lib:
             raise ValueError('请先连接微信、打开备份，或进入演示模式。')
@@ -329,7 +354,10 @@ class Service:
         if lib.get('demo'):
             return DemoArchive()
         ids = snapshot.names.keys() if snapshot and snapshot.root == lib['root'] else None
-        return Archive(lib, cache_root=cache_root, identity_from=identity_from, session_ids=ids)
+        archive = Archive(lib, cache_root=cache_root, identity_from=identity_from, session_ids=ids)
+        if photos and photos.root == lib['root']:
+            archive.data.local_photos = photos
+        return archive
 
     @contextmanager
     def cache_access(self):
@@ -347,12 +375,8 @@ class Service:
 
     @contextmanager
     def read_archive(self, library=None):
-        with self.cache_access():
-            archive = self.archive(library)
-            try:
-                yield archive
-            finally:
-                archive.close()
+        with self.cache_access(), closing(self.archive(library)) as archive:
+            yield archive
 
     def avatar(self,url):
         with self.cache_access():
@@ -383,7 +407,7 @@ class Service:
             return {'url':'data:'+image_type(blob)[1]+';base64,'+base64.b64encode(blob).decode() if blob else ''}
 
     def _assets_revision(self, expected=None):
-        # Under self.lock. Image recovery changes previews, not which records are selected.
+        # Under self.lock. Matching local photos refreshes previews without changing the selection.
         revision = f"{self._library_epoch}:{(self.library or {}).get('assets_revision','')}"
         if expected is not None and expected != revision:
             raise ValueError('账号或资源快照已更换，请重新选择。')
@@ -396,6 +420,7 @@ class Service:
             hidden = self.config['hidden_sessions']
             return {'version':VERSION, 'theme':self.config['theme'],
                     'online':self.online.status(),
+                    'mcp_refresh_request':mcp_refresh.pending(self.root, lib),
                     'session_sort':dict(self.config['session_sort']),
                     'session_scope':scope, 'hidden_session_count':len(hidden.get(scope, ())),
                     'hide_help_seen':scope in hidden,
@@ -403,15 +428,13 @@ class Service:
                     'accent':self.config['accent'],'accents':accent_choices(),'appearance':self.appearance(),
                     'export_dir':self.config['export_dir'],
                     'archive_options':public_options(self.config.get('archive_options')),
-                    'image_recovery_skip_help':self.config['image_recovery_skip_help'],
                     'storage_dir':str(self.storage_root),'storage_warning':self.storage_warning,'storage_busy':self._maintenance,
                     'storage_limit_gb':self.config['storage_limit_gb'],
-                    'storage_limit_help_hidden':self.config['storage_limit_help_hidden'],
-                    'moments_timeline_help_hidden':self.config['moments_timeline_help_hidden'],
-                    'favorites_help_hidden':self.config['favorites_help_hidden'],
+                    **{key:self.config[key] for key in HELP_FLAGS},
                     'library':dict(name=lib.get('profile',{}).get('name') or lib['name'],
                                    profile=lib.get('profile',{}),demo=lib.get('demo', False),
                                    live=bool(lib.get('account_dir')),assets_revision=self._assets_revision(),
+                                   partial_shards=len(lib.get('excluded_shards', ())),
                                    data_revision=hashlib.sha256((lib.get('root','')+lib.get('assets_revision','')+lib.get('media_revision','')).encode()).hexdigest()[:16],
                                    imported_at=lib.get('imported_at','')) if lib else None,
                     'tasks': [self.public_task(t) for t in reversed(self.config['tasks'])]}
@@ -448,12 +471,23 @@ class Service:
         tables = {Wx4Data.msg_table_for(uid) for uid in hidden}
         return [uid for uid in requested if Wx4Data.msg_table_for(uid) in tables]
 
-    @staticmethod
-    def public_task(t):
-        result={k:v for k,v in t.items() if k not in ('folder','files','session_progress','session_scope','finished_at')}
+    def public_task(self, t):
+        result={k:v for k,v in t.items() if k not in ('folder','files','session_progress','session_scope','finished_at','can_match_photos')}
         if t.get('session_progress'):
             result['has_session_progress'] = True
-        result['category']=task_category(t)
+        result['category'] = task_category(t)
+        if t['kind'] == 'recover_images':
+            # Old details can point to controls no longer available on this task.
+            result['detail'] = '旧版任务，仅保留历史记录。'
+        summary = t.get('resource_summary')
+        encrypted = summary.get('encrypted') if isinstance(summary, dict) else None
+        if (t['kind'] == 'export' and t['status'] == 'completed' and result['category'] in ('sessions', 'moments')
+                and type(encrypted) is int and encrypted > 0 and not t.get('demo') and t.get('session_scope')
+                and self.library and self.library.get('account_dir') and not self.library.get('demo')
+                and t['session_scope'] == session_scope(self.library)):
+            result['can_match_photos'] = True
+        if self._pending_partial and t['id'] == self._pending_partial[0] and t['status'] == 'failed':
+            result['can_open_partial'] = True
         files=t.get('files') or []
         if files:
             result['title']='、'.join(f['name'] for f in files)
@@ -473,13 +507,18 @@ class Service:
                     continue
                 for row in task.get('session_progress') or (task,):
                     uid = row.get('session')
-                    if not uid or row.get('status') != 'completed':
+                    count = row.get('added', row.get('count', 0))
+                    if row.get('status') != 'completed' or not isinstance(uid, str) or not uid:
+                        continue
+                    if type(count) is not int or count < 0:
                         continue
                     if self._session_snapshot:
                         uid = self._session_snapshot.resolve(uid)
                     key = ('group:' if uid.endswith('@chatroom') else 'friend:') + uid
-                    stats = result.setdefault(key, dict(exportedMessageCount=0, successfulExportCount=0, lastSuccessfulExportAt=0))
-                    stats['exportedMessageCount'] += row.get('added', row.get('count', 0))
+                    if key not in result:
+                        result[key] = dict(exportedMessageCount=0, successfulExportCount=0, lastSuccessfulExportAt=0)
+                    stats = result[key]
+                    stats['exportedMessageCount'] += count
                     stats['successfulExportCount'] += 1
                     stats['lastSuccessfulExportAt'] = max(stats['lastSuccessfulExportAt'], task.get('finished_at', 0))
         return result
@@ -516,6 +555,8 @@ class Service:
             identity = backup_id(archive.data) if anonymous else None
             with self.lock:
                 lib.update(profile=profile, wxid=profile['wxid'], name=profile['name'])
+                if not lib.get('finder_account') and archive.data.message_files:
+                    lib['message_files'] = archive.data.message_files
                 if anonymous:
                     lib['backup_id'] = identity
 
@@ -524,7 +565,7 @@ class Service:
             if self._closed:raise ValueError('软件正在退出，请稍候。')
             if self._maintenance and kind not in ('storage_migrate', 'storage_cleanup'):
                 raise ValueError('正在整理缓存位置，请等待存储任务完成。')
-            if self.storage_warning and kind in ('connect', 'export', 'refresh_assets', 'recover_images'):
+            if self.storage_warning and kind in ('connect', 'export', 'refresh_assets'):
                 raise ValueError(self.storage_warning)
             if self._updating:raise ValueError('正在准备软件更新，请稍候。')
             if kind != 'export' and sum(t['kind'] != 'export' and t['status'] in ('queued','running') for t in self.config['tasks']) >= 10:
@@ -532,7 +573,7 @@ class Service:
             job = dict(id=uuid.uuid4().hex, kind=kind, title=title, status='queued', progress=0,
                        detail='等待处理', count=0, created_at=datetime.now().strftime('%Y-%m-%d %H:%M'),
                        demo=bool(self.library and self.library.get('demo')))
-            job.update(fields)
+            self._update(job, **fields)
             self.config['tasks'].append(job)
             self.events[job['id']] = threading.Event()
             if packaging is not None:
@@ -558,7 +599,7 @@ class Service:
             except RuntimeError as error:
                 for job, _ in jobs:
                     self.events[job['id']].set()
-                    job.update(status='cancelled', detail='任务未能进入处理队列，请重新创建。')
+                    self._update(job, status='cancelled', detail='任务未能进入处理队列，请重新创建。')
                     if job['kind'] in ('storage_migrate', 'storage_cleanup'):
                         self._maintenance = False
                 self.save()
@@ -603,13 +644,15 @@ class Service:
             message = str(exc)
             if len(message) > 240 or any(s in message for s in ('enc_key','Traceback')):
                 message = '处理失败，请检查数据目录和微信登录状态后重试。'
-            self._update(job, status='failed', detail=message or type(exc).__name__)
+            # The UI notifies only once, as soon as it sees the terminal status.
+            failure = dict(status='failed', detail=message or type(exc).__name__)
             if isinstance(exc, ConnectionProblem):
-                self._update(job, error_code=exc.code, diagnostic={**job.get('diagnostic', {}), **exc.details})
+                failure.update(error_code=exc.code, diagnostic={**job.get('diagnostic', {}), **exc.details})
             elif isinstance(exc, PermissionError):
-                self._update(job, error_code='access_denied', detail='读取或写入被系统拒绝，请检查目录权限及安全软件拦截。诊断文件可用于进一步排查。')
+                failure.update(error_code='access_denied', detail='读取或写入被系统拒绝，请检查目录权限及安全软件拦截。诊断文件可用于进一步排查。')
             elif isinstance(exc, OSError):
-                self._update(job, error_code='io_error')
+                failure['error_code'] = 'io_error'
+            self._update(job, **failure)
         finally:
             if job['kind'] in ('storage_migrate', 'storage_cleanup'):
                 with self.lock:self._maintenance=False
@@ -638,26 +681,22 @@ class Service:
     def _invalidate_connections(self):
         """Called under lock: a stale worker must never restore a signed-out account."""
         self._library_epoch += 1
+        self._pending_partial = None
+        self._local_photos = None
         self._moments_preview_cache.clear()
         self._session_snapshot = None
         self._incremental = {}
         self._startup_reconnect_result = None
         cancelled = False
         for task in self.config['tasks']:
-            if task['kind'] in ('connect','refresh_assets','recover_images') and task['status'] in ('queued','running'):
+            if task['kind'] in ('connect','refresh_assets','match_photos') and task['status'] in ('queued','running'):
                 cancelled |= self._cancel_task(task)
         if cancelled:
             self.save()
 
     def _switch_archive(self, library):
         # Under self.lock. Do not expose a different account if saving the choice fails.
-        previous = self.config['library']
-        self.config['library'] = library
-        try:
-            self.save()
-        except BaseException:
-            self.config['library'] = previous
-            raise
+        self._save_changes(library=library)
         self.library = library
         self._demo_previous = None
         self._invalidate_connections()
@@ -697,21 +736,30 @@ class Service:
             self._startup_reconnect_result=self.connect(account_id)
             return self._startup_reconnect_result
 
-    def import_archive(self, path):
+    def import_archive(self, path, *, interactive=False):
         with self.cache_access():
             epoch = self._library_epoch
-            root = validate_root(path)
+            problems = {} if interactive else None
+            root = validate_root(path, problems=problems)
             lib = dict(name=Path(root).name or '本地归档', root=root, wxid='', imported_at=datetime.now().strftime('%Y-%m-%d %H:%M'))
-            archive = self.archive(lib)
-            try:
-                if not archive.sessions():
+            with closing(Archive(lib, cache_root=self.storage_root, shard_errors=problems)) as archive:
+                sessions = archive.sessions()
+                if not sessions:
                     raise ValueError('没有找到可浏览的会话。请检查备份是否完整。')
-                self.hydrate_profile(archive,lib)
-            finally:
-                archive.close()
+                self.hydrate_profile(archive, lib)
+                if problems:
+                    lib['excluded_shards'] = sorted(problems)
+                    detail = f'有 {len(problems)} 个数据库异常，仍能打开 {len(sessions)} 个会话，记录可能不完整。'
+                    lib['pending_stamp'] = storage.snapshot_stamp(root, partial=True)
             with self.lock:
                 if self._closed or epoch != self._library_epoch:
                     raise ValueError('数据来源已切换，请重新选择备份。')
+                if problems:
+                    job = self._new_job('connect', '打开已有备份', status='failed', demo=False,
+                                        detail=detail, error_code='partial_snapshot',
+                                        diagnostic={k+'_shards':n for k,n in Counter(problems.values()).items()})
+                    self._pending_partial = (job['id'], lib)
+                    return {'partial': True}
                 self._switch_archive(lib)
             return self.state()
 
@@ -721,7 +769,7 @@ class Service:
             lib=self.library
             if not lib:raise ValueError('请先连接微信。')
             if lib.get('demo') or not lib.get('account_dir'):return {'reload':True}
-            if any(t['kind'] in ('connect','refresh_assets','recover_images') and t['status'] in ('queued','running') for t in self.config['tasks']):
+            if any(t['kind'] in ('connect','refresh_assets') and t['status'] in ('queued','running') for t in self.config['tasks']):
                 raise ValueError('正在连接或整理微信，请等待当前任务完成。')
             if not self.detect()['running']:raise ValueError('请先打开并登录电脑微信。')
             wanted=os.path.normcase(os.path.abspath(lib['account_dir']))
@@ -752,6 +800,61 @@ class Service:
             accounts.append({'id':token,'name':'微信账号','wxid':account['wxid']})
         return accounts[0] if len(accounts) == 1 else {'accounts': accounts}
 
+    def _inspect_snapshot(self, job, library, check, expected=()):
+        problems = {}
+        try:
+            validate_root(library['root'], problems=problems, expected=expected)
+        except MissingMessageDatabase as exc:
+            raise ConnectionProblem('没有可用的消息库，已保留原归档。请确认数据目录和备份内容。',
+                                    'snapshot_missing_databases', {'missing':['消息库'], 'missing_shards':len(problems)}) from exc
+        with closing(Archive(library, shard_errors=problems)) as archive:
+            sessions = archive.sessions()
+            if sessions:
+                self.hydrate_profile(archive, library)
+                self._update(job, title='连接微信 · ' + library['name'])
+        if problems:
+            counts = {reason + '_shards': count for reason, count in Counter(problems.values()).items()}
+            if not sessions:
+                raise ConnectionProblem('没有找到可读取的会话。原有归档未更换，请检查电脑微信中的聊天记录或使用完整备份。',
+                                        'no_readable_messages', counts)
+            library['excluded_shards'] = list(problems)
+            library['pending_stamp'] = storage.snapshot_stamp(library['root'], partial=True)
+            with self.lock:
+                check()
+                self._pending_partial = (job['id'], library)
+            first = next(iter(problems))
+            cause = {'unreadable':'无法读取', 'missing':'缺失', 'schema':'含无法识别的消息表'}[problems[first]]
+            raise ConnectionProblem(
+                f'{Path(first).name} {cause}。共 {len(problems)} 个数据库异常，已保留原归档。'
+                f'可在任务页仅打开其余 {len(sessions)} 个可用会话，部分记录会缺失。',
+                'partial_snapshot', counts)
+        if not sessions:
+            raise ValueError('快照中没有可用会话，请检查账号或重新同步。')
+        return sessions
+
+    def open_partial(self, job_id):
+        with self.cache_access():
+            with self.lock:
+                pending = self._pending_partial
+                if not pending or pending[0] != job_id or not any(
+                        t['id'] == job_id and t['status'] == 'failed' for t in self.config['tasks']):
+                    raise ValueError('这份临时快照已失效，请重新连接。')
+                library = dict(pending[1])
+            if library.pop('pending_stamp') != storage.snapshot_stamp(library['root'], partial=True):
+                raise ValueError('备份内容已变化，请重新选择。')
+            problems = {}
+            validate_root(library['root'], problems=problems)
+            if set(problems).difference(library['excluded_shards']):
+                raise ValueError('备份内容已变化，请重新选择。')
+            with closing(self.archive(library)) as archive:
+                if not archive.sessions():
+                    raise ValueError('没有可读取的会话，已保留原归档。')
+            with self.lock:
+                if self._closed or pending is not self._pending_partial:
+                    raise ValueError('数据来源已切换，请重新连接。')
+                self._switch_archive(library)
+                return self.state()
+
     def connect(self, account_id):
         with self.lock:
             if account_id not in self.accounts:
@@ -760,6 +863,7 @@ class Service:
                 raise ValueError('正在连接并整理微信，请等待当前任务完成。')
             account = dict(self.accounts[account_id])
             job = self._new_job('connect', '连接微信 · ' + account['dir_name'])
+            previous_pending, self._pending_partial = self._pending_partial, None
             job['demo'] = False
             epoch=self._library_epoch
         def check_connection():
@@ -769,6 +873,8 @@ class Service:
         def work():
             from wx4 import key, decrypt
             check_connection()
+            if previous_pending:
+                storage.discard_pending_snapshot(self, previous_pending, check_connection)
             slot = self.storage_root/'archives'/account_id
             slot.mkdir(parents=True, exist_ok=True)
             keys_file = slot/'keys.json'
@@ -785,7 +891,7 @@ class Service:
                 denied = sum(bool(item.get('error')) for item in ex.stats.get('scan', []))
                 if denied:
                     raise ConnectionProblem('检测到微信，但读取微信进程被拒绝。请以与微信相同的权限运行 Moect。', 'process_access_denied', {'denied_processes': denied})
-                raise ConnectionProblem('未取得与所选数据库匹配的读取凭据。请确认登录账号与目录一致；当前微信版本也可能改变了凭据的内存布局，可导出诊断信息排查。恢复图片不会解决数据库连接问题。', 'no_matching_keys', {'database_count': len(ex.db_files)})
+                raise ConnectionProblem('未取得与所选数据库匹配的读取凭据。请确认登录账号与目录一致；当前微信版本也可能改变了凭据的内存布局，可导出诊断信息排查。', 'no_matching_keys', {'database_count': len(ex.db_files)})
             destination = slot/('snapshot_'+job['id'][:12])
             self._update(job, progress=45, stage='snapshot', detail='正在创建本地聊天快照…')
             n = 0
@@ -796,33 +902,18 @@ class Service:
             try:
                 res = decrypt.decrypt_all(keys, account['db_storage'], str(destination), progress=dec_progress,cancel=check_connection)
                 check_connection()
-                required = {'会话库': bool(list(destination.rglob('session.db'))), '消息库': bool(list(destination.rglob('message_*.db')))}
-                missing = [name for name, present in required.items() if not present]
-                if missing:
-                    raise ConnectionProblem('连接后的快照缺少' + '、'.join(missing) + '。读取凭据可能不完整，或这些数据库未能复制解密；可导出诊断文件排查。',
-                                            'snapshot_missing_databases', {'missing': missing, 'resolved_databases': len(keys),
-                                            'failed_databases': len(res['failed']), 'skipped_databases': len(res.get('skipped', []))})
-                try:
-                    validate_root(destination)
-                except ValueError as error:
-                    raise ConnectionProblem('聊天快照未能通过数据库校验，请重新连接或导出诊断文件。',
-                                            'snapshot_invalid', {'resolved_databases': len(keys), 'failed_databases': len(res['failed'])}) from error
                 self._update(job, stage='load')
                 lib = dict(name=account['dir_name'], root=str(destination), wxid=account['wxid'],
                            account_dir=account['path'], storage_root=str(self.storage_root), imported_at=datetime.now().strftime('%Y-%m-%d %H:%M'))
-                archive = Archive(lib)
-                try:
-                    sessions = archive.sessions()
-                    if not sessions: raise ValueError('快照中没有可用会话，请检查账号或重新同步。')
-                    self.hydrate_profile(archive,lib)
-                    self._update(job,title='连接微信 · '+lib['name'])
-                finally: archive.close()
+                expected = (item['rel'] for item in ex.db_files)
+                sessions = self._inspect_snapshot(job, lib, check_connection, expected)
                 failed = len(res['failed'])
                 resolved={name.replace('\\','/') for name in keys}
                 missing_media=sum(Path(item['rel']).name.startswith('media_') and item['rel'].replace('\\','/') not in resolved for item in ex.db_files)
                 with self.lock:
                     check_connection()
                     self._library_epoch += 1
+                    self._local_photos = None
                     self._moments_preview_cache.clear()
                     self._session_snapshot = None
                     self._demo_previous = None
@@ -830,8 +921,9 @@ class Service:
                 self._update(job, diagnostic={**job.get('diagnostic',{}),'media_databases_missing':missing_media},
                              detail='已连接，找到 %d 个会话%s%s' % (len(sessions), ('；%d 个数据库未能处理' % failed) if failed else '',
                                 ('；%d 个语音数据库尚无可用读取凭据，部分语音可能缺失' % missing_media) if missing_media else ''))
-            except BaseException:
-                shutil.rmtree(destination, ignore_errors=True)
+            except BaseException as exc:
+                if not isinstance(exc, ConnectionProblem) or exc.code != 'partial_snapshot':
+                    shutil.rmtree(destination, ignore_errors=True)
                 raise
         self._submit_jobs([(job, work)])
         return {'job':job['id']}
@@ -899,12 +991,7 @@ class Service:
                     raise ValueError('隐藏列表已变化，请重新打开。')
                 updated = [uid for uid in current if uid not in selected]
             # An empty saved list also remembers that this account has seen the introduction.
-            self.config['hidden_sessions'] = {**saved, scope: updated}
-            try:
-                self.save()
-            except BaseException:
-                self.config['hidden_sessions'] = saved
-                raise
+            self._save_changes(hidden_sessions={**saved, scope: updated})
             return self.state()
 
     @contextmanager
@@ -991,7 +1078,37 @@ class Service:
             else:
                 result = preview(archive, library, payload, self.storage_root/'previews', check)
             check()
+            if 'photo_id' in result:
+                result['photo_epoch'] = epoch
             return result
+
+    def set_photo(self, payload, filename=None):
+        # The file path comes only from a native file chooser. JS can only remove a link.
+        from .media_preview import message_at
+        session = payload.get('session')
+        with self.lock:
+            epoch = self._library_epoch
+            if (not self.library or self.library.get('demo') or not payload.get('scope')
+                    or payload.get('photo_epoch') != epoch):
+                raise ValueError('快照已变化，请重新打开预览。')
+        with self._read_session(session, payload['scope']) as (archive, _):
+            message = message_at(archive, payload)
+            root = archive.data.root
+            identity = photo_id(root, session, message)
+            if message['kind'] != 'image' or identity != payload.get('photo_id'):
+                raise ValueError('图片消息已变化，请重新打开预览。')
+            entry = selected_file(filename) if filename is not None else None
+        with self.lock:
+            if epoch != self._library_epoch or self._closed:
+                raise ValueError('快照已变化，请重新打开预览。')
+            photos = self._local_photos or LocalPhotos(root)
+            selected = dict(photos.selected)
+            if entry:
+                selected[identity] = entry
+            else:
+                selected.pop(identity, None)
+            self._local_photos = LocalPhotos(root, photos.originals, selected)
+        return {'ok': True}
 
     def _finish_export_files(self, job, result, staging, output, folder_name, packaging, password, source_bytes,
                              *, batch=False):
@@ -1037,6 +1154,8 @@ class Service:
     def preview_incremental(self, job_id=None, *, folder=None, request=None):
         with self.lock:
             library = dict(self.library or {})
+            if library.get('excluded_shards'):
+                raise ValueError('当前仅读取了部分消息库。请恢复完整快照后再增量更新，以免影响已有归档。')
             if not incremental.owner(library):
                 raise ValueError('请先连接原账号，或打开包含账号信息的聊天快照。')
             if folder is None:
@@ -1062,7 +1181,7 @@ class Service:
         result = incremental.preview(plan, token)
         with self.lock:
             check()
-            self._incremental = dict(plan, token=token, epoch=epoch, request=request) if result['added'] else {}
+            self._incremental = dict(plan, token=token, epoch=epoch, request=request) if result['changed'] else {}
         return result
 
     def start_incremental(self, token, direction='both'):
@@ -1081,8 +1200,12 @@ class Service:
                 raise ValueError('当前快照在所选范围内没有新增消息。')
             entry, batch = plan['path'], plan['batch']
             added = sum(row[direction] for row in selected)
+            repaired = sum(len(row['repairs']) for row in selected)
+            if not added and (direction != 'both' or not repaired):
+                raise ValueError(incremental.STALE)
             title = f'批量增量更新 · {len(selected)} 个会话' if batch else '增量更新 · ' + selected[0]['manifest']['name']
-            children = [dict(name=row['manifest']['name'], session=row['manifest']['session'], status='queued', scanned=0, count=0, total=row[direction])
+            children = [dict(name=row['manifest']['name'], session=row['manifest']['session'], status='queued', scanned=0, count=0,
+                             total=row[direction], repair_total=len(row['repairs']))
                         for row in selected]
             details = dict(session_progress=children) if batch else dict(session=selected[0]['manifest']['session'])
             job = self._new_job('export', title, format='html', session_total=len(selected),
@@ -1096,7 +1219,7 @@ class Service:
         def work():
             check()
             self._update(job, progress=3, detail='正在核对历史消息…')
-            written = 0
+            written = completed_media = 0
             media = identities = None
 
             def update_one(index):
@@ -1107,32 +1230,42 @@ class Service:
                 child = children[index]
                 self._update(child, status='running')
                 session = dict(display=previous['name'], username=previous['session'])
-                tracker = incremental.HtmlUpdate(plan['account'], previous, direction, row['before'])
                 options = dict(previous['export_options'], format='html', _theme=previous['theme'], kind='all', query='')
-                if direction == 'before' and 'end' in previous['filters']:
+                mode = direction if row[direction] else 'repair'
+                if mode in ('before', 'repair') and 'end' in previous['filters']:
                     options['end'] = previous['filters']['end']
                 last = 0.0
 
-                def progress(_, count):
-                    nonlocal last, written
-                    if count == child['count']:
+                def progress(_, count, *, repairing=False):
+                    nonlocal last, written, completed_media
+                    field, total = ('repaired', 'repair_total') if repairing else ('count', 'total')
+                    delta = count - child.get(field, 0)
+                    if delta <= 0:
                         return
                     now = time.monotonic()
-                    if count < child['total'] and now - last < 0.2:
+                    if count < child[total] and now - last < 0.2:
                         return
                     last = now
                     with self.lock:
-                        written += count - child['count']
-                        child.update(scanned=count, count=count)
-                        self._update(job, count=written, progress=min(88, 8 + 80*written//added),
-                                     detail=f'正在补充消息 {written:,} / {added:,} 条…')
+                        child[field] = count
+                        if repairing:
+                            completed_media += delta
+                            detail = f'正在补齐本地附件 {completed_media:,} / {repaired:,} 个…'
+                        else:
+                            written += delta
+                            child['scanned'] = count
+                            detail = f'正在补充消息 {written:,} / {added:,} 条…'
+                        percent = 8 + 80*(written+completed_media)//(added+repaired)
+                        self._update(job, count=written, progress=min(88, percent), detail=detail)
 
+                tracker = incremental.HtmlUpdate(plan['account'], previous, mode, row['before'], row=row,
+                                                 progress=lambda n: progress(None, n, repairing=True))
                 folder = Path(temp)/str(index)
                 folder.mkdir()
                 with closing(self.archive(library, identity_from=identities)) as archive:
                     result = export_session(archive, session, options, folder, self.assets, lambda _: check(), check,
                                             scan_progress=progress, batch=batch, batch_media=media, html_update=tracker)
-                if tracker.source.checkpoint() != row['source'].checkpoint(direction) or result['count'] != row[direction]:
+                if tracker.source.checkpoint() != row['source'].checkpoint(mode) or result['count'] != row[direction]:
                     raise ValueError(incremental.STALE)
                 row['manifest'] = tracker.manifest
                 self._update(child, status='completed')
@@ -1153,8 +1286,7 @@ class Service:
                 for view in views:
                     summary.update(view['resource_summary'])
                 count = sum(view['count'] for view in views)
-                first = min(v['chunks'][0]['start_time'] for v in views if v['chunks'])
-                last = max(v['chunks'][-1]['end_time'] for v in views if v['chunks'])
+                first, last = time_span(chunk for view in views for chunk in view['chunks'])
                 result = dict(path=str(entry), format='html', count=count, resource_summary=dict(summary),
                               name=title, start_time=first, end_time=last)
                 sizes = folder_sizes(entry.parent, check)
@@ -1166,10 +1298,13 @@ class Service:
                     for task in self.config['tasks']:
                         if task.get('incremental') and task.get('files') and task['files'][0]['path'] == str(entry):
                             task.pop('incremental', None)
-                    self._update(job, files=[result], incremental=True, added=added,
+                    changes_text = []
+                    if added:changes_text.append(f'已新增 {added:,} 条消息')
+                    if repaired:changes_text.append(f'已补齐 {repaired:,} 个附件')
+                    self._update(job, files=[result], incremental=True, added=added, repaired=repaired,
                                  count=count, start_time=first, end_time=last, resource_summary=dict(summary),
                                  size_info=sizes, session_exported=len(selected),
-                                 detail=f'已新增 {added:,} 条消息，归档共 {count:,} 条')
+                                 detail='，'.join(changes_text)+f'，归档共 {count:,} 条')
 
         self._submit_jobs([(job, work)])
         return {'job':job['id']}
@@ -1196,12 +1331,16 @@ class Service:
         source_bytes = storage.source_database_bytes(library)
         count = len(sessions)
         batch = count > 1
-        account = incremental.owner(library) if incremental.eligible(options, packaging) else None
+        partial = len(library.get('excluded_shards', ()))
+        if partial:options['_partial'] = True
+        account = incremental.owner(library) if not partial and incremental.eligible(options, packaging) else None
         title = f'批量导出 · {count:,} 个会话' if batch else sessions[0]['display']
         if batch:
             folder_name = '批量导出_' + datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
         else:
             folder_name = export_folder_name(title, sessions[0]['username'])
+        if partial:
+            folder_name += '_部分记录'
         if options['demo']:
             folder_name += '_演示'
         with self.lock:
@@ -1215,6 +1354,10 @@ class Service:
             children = [dict(name=s['display'], session=s['username'], status='queued', scanned=0, count=0, total=None)
                         for s in sessions] if batch else []
             details = dict(session_progress=children) if batch else dict(session=sessions[0]['username'])
+            if partial:
+                details['partial_shards'] = partial
+                details['partial_database'] = any(Path(p).name=='session.db' or p in library.get('message_files', ())
+                                                  for p in library['excluded_shards'])
             job = self._new_job('export', title, packaging=packaging, format=fmt, demo=options['demo'],
                                 start_time=options.get('start'), end_time=options.get('end'), session_total=count, session_scope=scope, **details)
 
@@ -1382,16 +1525,17 @@ class Service:
                     stats = Counter()
                     for record in records:
                         stats.update(record.get('resource_summary', {}))
-                    starts = [record['start_time'] for record in records if record.get('start_time') is not None]
-                    ends = [record['end_time'] for record in records if record.get('end_time') is not None]
+                    first, last = time_span(records)
                     summary = dict(name=title, path=str(entry), format=fmt, count=finished_messages,
-                                   start_time=min(starts, default=None), end_time=max(ends, default=None),
+                                   start_time=first, end_time=last,
                                    resource_summary=dict(stats))
                 summary.pop('sqlite_session', None)
                 self._update(job, progress=90, detail='正在整理导出文件…')
                 folder, sizes = self._finish_export_files(job, summary, staging, output, folder_name, packaging,
                                                           password, source_bytes, batch=batch)
                 detail = f'已保存 {len(records):,} 个会话，共 {finished_messages:,} 条消息'
+                if partial:
+                    detail += f'，有 {partial} 个数据库异常，记录可能不完整'
                 if len(finished) > len(records):
                     detail += f'，{len(finished)-len(records):,} 个会话无匹配消息'
                 if failures:
@@ -1503,34 +1647,37 @@ class Service:
                         if len(cache)>4:cache.pop(next(iter(cache)))
                 return result
 
-    def recover_images(self):
-        from .image_recovery import recover_local_images
+    def match_photos(self, folder, scope):
         with self.lock:
-            library = dict(self.library or {})
+            library = self.library
+            if not library or not library.get('account_dir') or not scope or scope != session_scope(library):
+                raise ValueError('当前账号已切换，请重新选择图片文件夹。')
+            if any(t['kind'] == 'match_photos' and t['status'] in ('queued','running') for t in self.config['tasks']):
+                raise ValueError('正在索引图片，请稍候。')
             epoch = self._library_epoch
-            if not library.get('account_dir') or library.get('demo'):
-                raise ValueError('请先连接本机微信账号，再恢复图片读取。')
-            if any(t['kind'] in ('connect', 'refresh_assets', 'recover_images') and t['status'] in ('queued', 'running') for t in self.config['tasks']):
-                raise ValueError('正在整理微信或恢复图片，请等待当前任务完成。')
-            job = self._new_job('recover_images', '恢复图片读取')
+            job = self._new_job('match_photos', '匹配本地原图')
+
         def check():
             self._check(job)
-            with self.lock:
-                if epoch != self._library_epoch or not self.library or self.library.get('root') != library.get('root'):
-                    raise Cancelled()
+            if epoch != self._library_epoch:
+                raise Cancelled()
+
         def work():
-            def status(message):
-                self._update(job, detail=message, progress=min(90, job['progress'] + 10))
-            with self.read_archive(library) as archive:
-                result = recover_local_images(archive.data, check, status)
+            self._update(job, detail='正在检查所选文件夹内的图片…')
+            try:
+                index = photo_index(folder, check)
+            except OSError:
+                raise ValueError('无法读取所选文件夹，请检查位置和访问权限。') from None
+            if not index:
+                raise ValueError('该文件夹中没有可用的普通图片。请选择直接存放原图的文件夹，每张不超过 32 MB。')
             with self.lock:
                 check()
+                photos = self._local_photos or LocalPhotos(library['root'])
+                self._local_photos = LocalPhotos(photos.root, index, photos.selected)
                 self._moments_preview_cache.clear()
                 self.library = {**self.library, 'media_revision': job['id']}
                 self.config['library'] = self.library
-                self._update(job, progress=100, count=result['samples'],
-                             detail='图片解密材料已恢复，预览已刷新；已有 HTML 请重新导出。' if result['decoded_sample']
-                             else '图片 AES 密钥已验证并保存，部分图片尾段或格式仍无法恢复，请重试预览。')
+                self._update(job, count=len(index), detail=f'已索引 {len(index)} 张本地图片。预览和重新导出时按内容匹配，仅本次连接有效。')
         self._submit_jobs([(job, work)])
         return {'job': job['id']}
 
@@ -1588,7 +1735,7 @@ class Service:
             self._assets_revision(payload.get('assetsRevision'))
             library=dict(self.library or {});epoch=self._library_epoch
             if not library.get('account_dir') or library.get('demo'):raise ValueError('请先连接本机微信账号，再刷新资源快照。')
-            if any(t['kind'] in ('connect','refresh_assets','recover_images') and t['status'] in ('queued','running') for t in self.config['tasks']):
+            if any(t['kind'] in ('connect','refresh_assets') and t['status'] in ('queued','running') for t in self.config['tasks']):
                 raise ValueError('正在连接或刷新微信，请等待当前任务完成。')
             if prepare_stickers:
                 job=self._new_job('refresh_assets','缓存所选表情资源',category='stickers')
@@ -1685,7 +1832,8 @@ class Service:
                 raise ValueError('缓存位置已更改，请重新提交导出。')
             output=Path(self.config['export_dir']).resolve()
             self._assets_revision(revision)
-            job = self._new_job('export', title, packaging=packaging, category=kind, format=kind, demo=False)
+            job = self._new_job('export', title, packaging=packaging, category=kind, format=kind,
+                                demo=False, session_scope=session_scope(library))
         folder_name=export_folder_name(profile['name']+'_'+label,(selection['author_id'] if selection else '') or profile['wxid'])
         def work():
             staging=output/('.partial_'+job['id']);staging.mkdir(parents=True,exist_ok=False)
@@ -1732,14 +1880,8 @@ class Service:
             candidates=[t for t in self.config['tasks'] if (clear or t['id'] in wanted) and (category=='all' or task_category(t)==category)]
             if not clear and any(t['status'] in ('queued','running') for t in candidates):raise ValueError('请先停止进行中的任务，再删除记录。')
             removed={t['id'] for t in candidates if t['status'] not in ('queued','running')}
-            previous_tasks, previous_events = self.config['tasks'], dict(self.events)
-            self.config['tasks']=[t for t in self.config['tasks'] if t['id'] not in removed]
-            for job_id in removed:self.events.pop(job_id,None)
-            try:
-                self.save()
-            except BaseException:
-                self.config['tasks'], self.events = previous_tasks, previous_events
-                raise
+            if removed:
+                self._save_changes(tasks=[t for t in self.config['tasks'] if t['id'] not in removed])
         return {'deleted':len(removed),'state':self.state()}
 
     def task_file(self,job_id):
@@ -1760,48 +1902,34 @@ class Service:
         raise ValueError('导出目录不存在或任务尚未完成')
 
     def settings(self, payload):
-        preference=session_sort(payload['session_sort']) if 'session_sort' in payload else None
-        if 'storage_limit_gb' in payload and not storage.valid_limit(payload['storage_limit_gb']):
-            raise ValueError('缓存上限选项无效')
-        if 'storage_limit_help_hidden' in payload and not isinstance(payload['storage_limit_help_hidden'],bool):
-            raise ValueError('缓存说明显示选项无效')
-        if 'image_recovery_skip_help' in payload and not isinstance(payload['image_recovery_skip_help'],bool):
-            raise ValueError('图片恢复提示选项无效')
-        if 'moments_timeline_help_hidden' in payload and not isinstance(payload['moments_timeline_help_hidden'],bool):
-            raise ValueError('公共朋友圈说明显示选项无效')
-        if 'favorites_help_hidden' in payload and not isinstance(payload['favorites_help_hidden'],bool):
-            raise ValueError('收藏说明显示选项无效')
+        changes = {key:payload[key] for key in HELP_FLAGS if key in payload}
+        for key, value in changes.items():
+            if type(value) is not bool:
+                raise ValueError(HELP_FLAGS[key])
+        if 'session_sort' in payload:
+            changes['session_sort'] = session_sort(payload['session_sort'])
+        if 'storage_limit_gb' in payload:
+            if not storage.valid_limit(payload['storage_limit_gb']):
+                raise ValueError('缓存上限选项无效')
+            changes['storage_limit_gb'] = payload['storage_limit_gb']
+        if payload.get('theme') in ('light', 'dark'):
+            changes['theme'] = payload['theme']
+        accent = payload.get('accent')
+        if accent is not None:
+            if not isinstance(accent, str) or accent not in ACCENT_IDS:
+                raise ValueError('主题色不受支持')
+            changes['accent'] = accent
         with self.lock:
-            theme=payload.get('theme');accent=payload.get('accent')
-            if accent is not None and (not isinstance(accent,str) or accent not in ACCENT_IDS):raise ValueError('主题色不受支持')
-            previous = dict(self.config)
-            if theme in ('light','dark'):self.config['theme']=theme
-            if accent is not None:self.config['accent']=accent
-            if preference is not None:self.config['session_sort']=preference
-            if 'image_recovery_skip_help' in payload:self.config['image_recovery_skip_help']=payload['image_recovery_skip_help']
-            if 'storage_limit_gb' in payload:self.config['storage_limit_gb']=payload['storage_limit_gb']
-            if 'storage_limit_help_hidden' in payload:self.config['storage_limit_help_hidden']=payload['storage_limit_help_hidden']
-            if 'moments_timeline_help_hidden' in payload:self.config['moments_timeline_help_hidden']=payload['moments_timeline_help_hidden']
-            if 'favorites_help_hidden' in payload:self.config['favorites_help_hidden']=payload['favorites_help_hidden']
-            try:
-                self.save()
-            except BaseException:
-                self.config = previous
-                raise
+            if any(self.config[key] != value for key, value in changes.items()):
+                self._save_changes(**changes)
         return self.state()
 
     def archive_preferences(self, payload):
         with self.lock:
             current = self.config.get('archive_options')
             if payload:
-                updated = update_options(current, payload)
-                self.config['archive_options'] = updated
-                try:
-                    self.save()
-                except BaseException:
-                    self.config['archive_options'] = current
-                    raise
-                current = updated
+                current = update_options(current, payload)
+                self._save_changes(archive_options=current)
             return public_options(current)
 
     def _schedule_storage_check(self, delay):
@@ -1837,22 +1965,28 @@ class Service:
                 raise Cancelled()
         try:
             check()
-            if self._storage_history_pending:
-                self._storage_history_pending = False
-                try:
-                    storage.reconcile_storage_history(self, check)
-                except (OSError, ValueError):
-                    pass
-            if not self._startup_limit_is_current():
+            try:
+                guard = storage.mcp_lock(self.root)
+            except BlockingIOError:
+                self._schedule_storage_check(5)
                 return
-            total = storage.storage_info(self, check)['bytes']
-            limit = self._startup_storage_limit * 1024**3
-            with self.lock:
-                check()
-                if not self._startup_limit_is_current() or total <= limit:
+            with guard:
+                if self._storage_history_pending:
+                    self._storage_history_pending = False
+                    try:
+                        storage.reconcile_storage_history(self, check)
+                    except (OSError, ValueError):
+                        pass
+                if not self._startup_limit_is_current():
                     return
-                job = self._new_job('storage_cleanup', '自动清理过期快照与缓存')
-            self._run(job, lambda: storage.cleanup(self, job, limit_bytes=limit, total_bytes=total))
+                total = storage.storage_info(self, check)['bytes']
+                limit = self._startup_storage_limit * 1024**3
+                with self.lock:
+                    check()
+                    if not self._startup_limit_is_current() or total <= limit:
+                        return
+                    job = self._new_job('storage_cleanup', '自动清理过期快照与缓存')
+                self._run(job, lambda: storage.cleanup_locked(self, job, limit_bytes=limit, total_bytes=total))
         except Cancelled:
             pass
         finally:
@@ -1886,13 +2020,7 @@ class Service:
                      *(Path(value) for value in self.config['storage_history'] if Path(value).is_absolute())]
             if any(path.is_relative_to(root/name) for root in roots for name in storage.MANAGED):
                 raise ValueError('请选择缓存目录之外的文件夹来保存导出文件。')
-            previous = self.config['export_dir']
-            self.config['export_dir'] = str(path)
-            try:
-                self.save()
-            except BaseException:
-                self.config['export_dir'] = previous
-                raise
+            self._save_changes(export_dir=str(path))
         return self.state()
 
     def storage_job(self, kind, directory=None):
@@ -1912,7 +2040,7 @@ class Service:
         return {'job': job['id']}
 
     def reset_storage(self):
-        with self.lock:
+        with self.lock, storage.mcp_lock(self.root):
             if self._maintenance or self._cache_readers or any(t['status'] in ('running', 'queued') for t in self.config['tasks']):
                 raise ValueError('请先等待当前任务完成。')
             previous = dict(self.config)
@@ -1942,15 +2070,13 @@ class Service:
         kind=payload.get('kind')
         if kind not in ('app','moments','stickers','favorites'):raise ValueError('新手教程类型无效')
         with self.lock:
-            target=self.config['tutorials_seen']
-            previous=target[kind]
-            if mark and previous!=TUTORIAL_REVISION:
-                target[kind]=TUTORIAL_REVISION
-                try:self.save()
+            seen = self.config['tutorials_seen']
+            if mark and seen[kind] != TUTORIAL_REVISION:
+                try:
+                    self._save_changes(tutorials_seen={**seen, kind:TUTORIAL_REVISION})
                 except OSError:
-                    target[kind]=previous
                     raise ValueError('教程显示记录未能保存，请检查软件数据目录的写入权限。') from None
-            return {'seen':target[kind]==TUTORIAL_REVISION}
+            return {'seen':self.config['tutorials_seen'][kind] == TUTORIAL_REVISION}
 
     def call(self, action, payload):
         handlers={'state':self.state, 'demo':self.demo, 'return_from_demo':self.return_from_demo,'detect':self.detect,
@@ -1959,6 +2085,7 @@ class Service:
                   'preview_incremental':lambda:self.preview_incremental(payload.get('id'), request=payload.get('request')),
                   'cancel_incremental_preview':lambda:self.cancel_incremental_preview(payload.get('request')),
                   'start_incremental':lambda:self.start_incremental(payload.get('token'), payload.get('direction','both')),
+                  'open_partial':lambda:self.open_partial(payload.get('id')),
                   'startup_reconnect':self.startup_reconnect, 'reconnect':self.reconnect,'logout':self.logout,
                   'avatar':lambda:self.avatar(payload.get('url')),
                   'sessions':self.sessions, 'messages':lambda:self.messages(payload),
@@ -1966,6 +2093,7 @@ class Service:
                   'set_sessions_hidden':lambda:self.set_sessions_hidden(payload),
                   'qce_preview':lambda:self.qce_preview(payload),
                   'preview_media':lambda:self.preview_media(payload),
+                  'unlink_photo':lambda:self.set_photo(payload),
                   'archive_preferences':lambda:self.archive_preferences(payload),
                   'storage_info':self.get_storage_info,
                   'storage_cleanup':lambda:self.storage_job('storage_cleanup'),
@@ -1976,7 +2104,6 @@ class Service:
                   'account_assets':lambda:self.account_assets(payload),
                   'favorite_preview':lambda:self.favorite_preview(payload),
                   'refresh_assets':lambda:self.refresh_assets(payload),'export_account':lambda:self.export_account(payload),
-                  'recover_images':self.recover_images,
                   'cancel':lambda:self.cancel(payload.get('id')),
                   'delete_task':lambda:self.delete_task(payload.get('id')),
                   'delete_tasks':lambda:self.delete_tasks(payload),
