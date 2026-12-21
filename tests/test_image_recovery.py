@@ -398,6 +398,62 @@ class ImageRecoveryTests(unittest.TestCase):
                 self.search_memory(b'\0' + self.key * 2 + b'\0', 'wxid_synthetic', {})
         self.assertFalse(list(self.root.rglob('image-keys.json')))
 
+    def _write_kvcomm(self, name, mtime=None):
+        kvcomm = self.root / 'Tencent/xwechat/net/kvcomm'
+        kvcomm.mkdir(parents=True, exist_ok=True)
+        path = kvcomm / name
+        path.write_bytes(b'')
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def test_kvcomm_derives_validated_key_without_opening_wechat_processes(self):
+        wxid = 'wxid_synthetic_account'
+        code = '987654321'
+        expected = hashlib.md5((code + wxid).encode()).hexdigest()[:16].encode()
+        self.original.write_bytes(encrypted_image(expected))
+        self._write_kvcomm('other_111_test.statistic')
+        self._write_kvcomm('key_abc_test.statistic')
+        self._write_kvcomm(f'key_{code}_test.statistic')
+        diagnostics = {}
+        with patch.dict(os.environ, {'APPDATA': str(self.root)}), \
+                patch.object(memory.kernel32, 'OpenProcess', side_effect=AssertionError('must not scan memory')):
+            found = media.find_dat_aes_key(str(self.original), pids=[999999], wxid=wxid, diagnostics=diagnostics)
+        self.assertEqual(found, expected)
+        self.assertEqual(diagnostics['key_source'], 'kvcomm')
+
+    def test_kvcomm_prefers_target_sample_key_over_secondary_sample(self):
+        wxid = 'wxid_synthetic_account'
+        secondary_key = hashlib.md5(('111' + wxid).encode()).hexdigest()[:16].encode()
+        target_key = hashlib.md5(('222' + wxid).encode()).hexdigest()[:16].encode()
+        self.original.write_bytes(encrypted_image(target_key))
+        recent = self.images / 'recent.dat'
+        recent.write_bytes(encrypted_image(secondary_key))
+        self._write_kvcomm('key_111_newer.statistic', mtime=200)
+        self._write_kvcomm('key_222_older.statistic', mtime=100)
+        diagnostics = {}
+        with patch.dict(os.environ, {'APPDATA': str(self.root)}), \
+                patch.object(memory.kernel32, 'OpenProcess', side_effect=AssertionError('must not scan memory')):
+            found = media.find_dat_aes_key(str(self.original), pids=[999999], sample_paths=[recent],
+                                           wxid=wxid, diagnostics=diagnostics)
+        self.assertEqual(found, target_key)
+        self.assertEqual(diagnostics['key_source'], 'kvcomm')
+
+    def test_kvcomm_mismatched_or_corrupt_sample_falls_back_and_enforces_padding(self):
+        wxid = 'wxid_synthetic_account'
+        code = '333444555'
+        kv_key = hashlib.md5((code + wxid).encode()).hexdigest()[:16].encode()
+        self._write_kvcomm(f'key_{code}_test.statistic')
+        self.original.write_bytes(encrypted_image(self.key))
+        diagnostics = {}
+        with patch.dict(os.environ, {'APPDATA': str(self.root)}):
+            self.assertEqual(self.search_memory(b'\0' + self.key * 2 + b'\0', wxid, diagnostics), self.key)
+        self.assertEqual(diagnostics['key_source'], 'process_string')
+        valid = encrypted_image(kv_key)
+        self.original.write_bytes(valid[:-1] + bytes([valid[-1] ^ 1]))
+        with patch.dict(os.environ, {'APPDATA': str(self.root)}):
+            self.assertIsNone(self.search_memory(b'\0' + self.key * 2 + b'\0', wxid, {}))
+
     def search_memory(self, payload, wxid, diagnostics, *, on_read=None, cancel=None):
         def query(_handle, address, information, _size):
             if address.value:
