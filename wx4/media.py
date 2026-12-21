@@ -318,7 +318,9 @@ def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeou
 
     for pid_index,pid in enumerate(pids):
         remaining=deadline-time.monotonic()
-        if remaining<=0:return None
+        if remaining<=0:
+            if diagnostics is not None:diagnostics['timed_out']=True
+            return None
         share=.7 if pid_index==0 and len(pids)>1 else 1/(len(pids)-pid_index)
         pid_deadline=min(deadline,time.monotonic()+max(2,remaining*share))
         h=memory.kernel32.OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,False,pid)
@@ -352,7 +354,9 @@ def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeou
                     checked+=1
                     if checked%256==0:
                         cancel()
-                        if time.monotonic()>=pid_deadline:break
+                        if time.monotonic()>=pid_deadline:
+                            if diagnostics is not None:diagnostics['timed_out']=True
+                            break
                     if cand in seen:continue
                     if len(seen)<250000:seen.add(cand)
                     if verified(cand):
