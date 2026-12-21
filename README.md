@@ -19,16 +19,16 @@
 [![系统](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-8771cf?labelColor=282333&style=flat-square)](docs/usage.md)
 [![许可证](https://img.shields.io/badge/license-GPL--3.0-8771cf?labelColor=282333&style=flat-square)](LICENSE)
 
-## 2.0.0 更新
+## 2.0.1 更新
 
-- 会话导出快了，消息多、附件多的群聊尤其明显。感谢 [@tian-jie](https://github.com/tian-jie) 分享代码和优化思路。
-- 已经导出过的 HTML 聊天记录可以接着更新了。点「增量」，既能补上新消息，也能把之前没导出的更早记录补进去，批量导出也支持。
-- 不想在列表里看到的会话可以批量隐藏，需要时到「设置 → 数据来源 → 隐藏列表」恢复。会话列表也能按常用导出和已导出条数排序。[#45](https://github.com/mofan6/Moect/issues/45)
-- 朋友圈可以跨页勾选、只导出想保留的几条，翻页也更顺畅了。
-- 修复了部分备份重复读取、漏导和时间筛选漏掉最后一秒内消息的问题。遇到损坏的消息库或不完整的归档时会给出提示。
-- 新增 Linux 版。Mac 和 Linux 都可以从左下角检查更新，发现新版后直接前往 GitHub 下载。[#46](https://github.com/mofan6/Moect/issues/46)
+- **JSON 和 JSONL 也能增量更新了。** 和 HTML 一样，可以追加新消息、补上更早的记录，单个会话和批量导出都支持。
+- 上次导出时没下载好的图片、视频等附件，后来在本地有了，点「增量」就能补。即使没有新消息，也不用重新导出整个会话。
+- 修复了部分备份因为存在空消息库而打不开的问题。Windows 新建快照时，如果个别消息库损坏，可以先打开可用部分。导出的文件会标明「部分记录」，不能用来做增量更新。
+- 改进了图片预览和导出后的图片链接。Windows 移除了单独的「恢复图片读取」。遇到缺图，可以在任务页点「匹配本地原图」，也可以在会话预览里单独选图。
+- MCP 支持跨会话搜索、统计消息和关键词、查看和刷新快照。搜索索引也能在设置里随缓存一起清理。
+- 修复了 Linux 版在原图刚保存时，预览有时仍显示压缩图的问题。
 
-[查看完整更新说明](docs/release-2.0.0.md) · [Mac 源码](https://github.com/mofan6/Moect/tree/macos) · [Linux 源码](https://github.com/mofan6/Moect/tree/linux)
+[查看完整更新说明](docs/release-2.0.1.md) · [Mac 源码](https://github.com/mofan6/Moect/tree/macos) · [Linux 源码](https://github.com/mofan6/Moect/tree/linux)
 
 ## 特性
 

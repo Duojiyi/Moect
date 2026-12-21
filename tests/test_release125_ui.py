@@ -213,6 +213,19 @@ class Release125UiTests(unittest.TestCase):
         self.assertEqual(tooltip.evaluate('el => getComputedStyle(el).borderBottomWidth'), '1px')
         self.assertEqual(errors,[])
 
+    def test_json_incremental_actions_follow_task_eligibility(self):
+        def task(fmt, eligible):
+            return dict(id=fmt, title=fmt, kind='export', category='sessions',
+                        format=fmt, status='completed', incremental=eligible)
+
+        page, errors = self.app(tasks=[task('json', True), task('jsonl', True), task('txt', False)])
+        page.locator('#nav-tasks').click()
+        choose = page.get_by_role('button', name='增量', exact=True)
+        expect(choose).to_have_attribute('title', re.compile('HTML.*JSON.*JSONL'))
+        actions = page.get_by_role('button', name='增量更新', exact=True)
+        expect(actions).to_have_count(2)
+        self.assertEqual(errors, [])
+
     def test_incremental_export_previews_once_then_uses_task_progress_and_completion(self):
         task = dict(id='initial', kind='export', category='sessions', format='html', title='单人归档',
                     status='completed', incremental=True)

@@ -278,26 +278,43 @@ def _kvcomm_image_key_candidates(wxid, cancel):
     appdata = os.environ.get('APPDATA', '')
     if not appdata or not 1 <= len(wxid.encode('utf-8')) <= 128:
         return
-    kvcomm = os.path.join(appdata, 'Tencent', 'xwechat', 'net', 'kvcomm')
-    if not os.path.isdir(kvcomm):
+    xwechat = os.path.join(appdata, 'Tencent', 'xwechat')
+    if not os.path.isdir(xwechat):
         return
-    entries = []
+    directories = []
     try:
-        with os.scandir(kvcomm) as listing:
+        with os.scandir(xwechat) as listing:
             for entry in listing:
                 cancel()
-                match = re.match(r'^key_([0-9]+)_.*\.statistic$', entry.name)
-                if not match:
+                if not re.fullmatch(r'net(?:_[0-9]+)?', entry.name):
                     continue
                 try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                    if entry.is_dir():
+                        directories.append(os.path.join(entry.path, 'kvcomm'))
                 except OSError:
                     continue
-                entries.append((mtime, match.group(1)))
     except OSError:
         return
+    entries = []
+    for kvcomm in directories:
+        if not os.path.isdir(kvcomm):
+            continue
+        try:
+            with os.scandir(kvcomm) as listing:
+                for entry in listing:
+                    cancel()
+                    match = re.match(r'^key_([0-9]+)_.*\.statistic$', entry.name)
+                    if not match:
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    entries.append((mtime, match.group(1)))
+        except OSError:
+            continue
     seen = set()
     for _mtime, code in sorted(entries, reverse=True):
         cancel()
