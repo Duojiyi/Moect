@@ -135,6 +135,36 @@ class PhotoTests(unittest.TestCase):
                 self.assertNotIn('resource_notice',row)
                 self.assertEqual((self.out/row['resources'][0]['path']).read_bytes(), original.read_bytes())
 
+    def test_deleted_duplicate_does_not_hide_an_identical_copy(self):
+        second = self.photos/'副本 # 50%.PNG'
+        second.write_bytes(PNG)
+        self.assertEqual(self.match()['count'], 1)
+        first, remaining = self.service._local_photos.originals[DIGEST]
+        first.unlink()
+        self.assertEqual(base64.b64decode(self.preview()['url'].split(',')[1]), PNG)
+        with self.service.read_archive() as archive, closing(ResourceStore(archive.data, SESSION, self.out, remote_media=False)) as store:
+            photo = store.local_photo(self.hints)
+            self.assertEqual((self.out/photo['path']).read_bytes(), PNG)
+            remaining.write_bytes(PNG + b'changed')
+            self.assertIsNone(store.local_photo(self.hints))
+
+    def test_cached_photo_removed_between_lookup_and_open_can_be_retried(self):
+        first = self.service.preview_media(self.hint(10))
+        metadata, = (self.root/'state'/'previews').rglob('preview.json')
+        cached = metadata.parent/json.loads(metadata.read_text(encoding='utf-8'))['path']
+        original_open = Path.open
+
+        def removed_on_open(path, *args, **kwargs):
+            if path == cached:
+                path.unlink()
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', removed_on_open):
+            result = self.service.preview_media(self.hint(10))
+        self.assertNotIn('url', result)
+        self.assertIn('重试', result['notice'])
+        self.assertEqual(self.service.preview_media(self.hint(10))['url'], first['url'])
+
     def test_cache_or_file_changes_after_batch_preview(self):
         self.match()
         self.assertIn('url', self.preview())

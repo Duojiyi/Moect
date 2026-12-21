@@ -59,7 +59,7 @@ def photo_index(folder, check):
                             break
                         digest.update(chunk)
                     if size <= LIMIT:
-                        photos.setdefault(digest.hexdigest(), path)
+                        photos.setdefault(digest.hexdigest(), []).append(path)
             except OSError:
                 continue
     return photos
@@ -73,7 +73,7 @@ def read_photo(path):
             blob = stream.read(LIMIT + 1)
         if len(blob) <= LIMIT and image_type(blob) and valid_image(blob):
             return blob
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         pass
     return None
 
@@ -90,8 +90,7 @@ def matching_photo(photos, hints, identity=None):
     # The message's original-file checksum is essential. Neither file names,
     # timestamps nor thumbnail references identify the corresponding original.
     for digest in hints.get('main_hashes') or ():
-        path = photos.originals.get(digest)
-        if path is not None:
+        for path in photos.originals.get(digest, ()):
             blob = read_photo(path)
             if blob and hashlib.md5(blob, usedforsecurity=False).hexdigest() == digest:
                 return digest, blob, 'original'
